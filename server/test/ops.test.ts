@@ -2614,3 +2614,143 @@ twoPerson('TWO-PERSON MODE still enforces what it did, margins included: a margi
   const notice = h.outbox.sent.find((message) => message.to === 'director@oversight.example');
   assert.match(notice?.text ?? '', /\nBy: olu\[@\]globalconnect\[\.\]example, approved by admin\[@\]globalconnect\[\.\]example\n/);
 });
+
+singlePerson('single-person mode, the deliberate choice: the `ops` role MAY change margins and the payment-approval rule and reactivate a company, alone; it still cannot manage staff, create or re-point a company, or see revenue. Deactivating, reactivating and renaming a company, disabling a person and removing them from a company are all reported', async () => {
+  h = await harness({ fourEyes: false, opsOversightEmails: ['director@oversight.example'] });
+  const admin = await staff();
+  const olu = await staff('olu@globalconnect.example', 'ops');
+  await h.activate(AMIRA);
+  // WHAT `ops` MAY DO ALONE (pinned: this is the owner's decision, not an oversight).
+  await olu.browser.get('/ops/companies/co_northfield');
+  await olu.browser.submit('/ops/companies/co_northfield/margin', { defaultPercent: '0.90', forwardPercent: '', overrides: '', tiers: '' });
+  assert.equal((await olu.browser.submit('/ops/companies/co_northfield/margin')).status, 303);
+  assert.equal((await h.stores.margins.get('co_northfield'))?.defaultBps, 90);
+  assert.equal((await olu.act('/ops/companies/co_northfield/approvals', { approvalsRequired: '2' })).status, 303);
+  assert.equal((await h.stores.directory.getCompany('co_northfield'))?.approvalsRequired, 2);
+  assert.equal((await olu.act('/ops/companies/co_castlebrook/deactivate')).status, 303);
+  assert.ok((await h.stores.directory.getCompany('co_castlebrook'))?.deactivatedAt);
+  assert.equal((await olu.act('/ops/companies/co_castlebrook/reactivate')).status, 303);
+  assert.equal((await h.stores.directory.getCompany('co_castlebrook'))?.deactivatedAt ?? null, null);
+  assert.equal((await olu.act('/ops/companies/co_northfield', { name: 'Northfield Trading (UK) Ltd', provider: 'provider-a', providerAccountId: 'sample-account-0001', providerContactId: 'sample-contact-0001' })).status, 303);
+  assert.equal((await olu.act('/ops/users/usr_dana/memberships/remove', { companyId: 'co_northfield' })).status, 303);
+  assert.equal((await olu.act('/ops/users/usr_dana/disable')).status, 303);
+  // EVERY ONE OF THOSE is on the week's list and was reported to the oversight address, in order.
+  assert.deepEqual((await audit('ops.oversight')).map((entry) => [entry.detail.action, entry.actor.label]).reverse(), [['company.margin', olu.email], ['company.approvals', olu.email], ['company.deactivate', olu.email], ['company.reactivate', olu.email], ['company.edit', olu.email], ['client.membership.remove', olu.email], ['client.disable', olu.email]]);
+  await h.mail.pump();
+  assert.equal(h.outbox.sent.filter((message) => message.to === 'director@oversight.example').length, 7);
+
+  // WHAT `ops` STILL CANNOT DO, on every route that is for ops admins: staff, a new company, a re-point, revenue.
+  const before = JSON.stringify([await h.stores.ops.users.list(), await h.stores.directory.listCompanies()]);
+  const adminOnly = h.opsRoutes.filter((route) => /^\/ops\/(staff|revenue|companies\/new|companies$)/.test(route.url) && route.method !== 'HEAD');
+  assert.ok(adminOnly.length >= 10, `only ${adminOnly.length} admin-only routes found`);
+  for (const route of adminOnly) {
+    const url = route.url.replace(':id', admin.id);
+    if (route.method === 'GET' && route.url === '/ops/companies') continue; // the list of companies is for everyone
+    const reply = route.method === 'GET' ? await olu.browser.get(url) : await olu.act(url, { name: 'X Ltd', email: 'x@globalconnect.example', role: 'ops_admin', provider: 'provider-b', providerAccountId: 'S00002', verification: 'verified in person at the office' });
+    assert.equal(reply.status, 403, `${route.method} ${route.url}`);
+  }
+  assert.equal((await olu.act('/ops/companies/co_castlebrook', { name: 'Castlebrook Imports (UK) Ltd', provider: 'provider-b', providerAccountId: 'S00003' })).status, 403, 're-pointing a company');
+  assert.equal(JSON.stringify([await h.stores.ops.users.list(), await h.stores.directory.listCompanies()]), before);
+  assert.doesNotMatch((await olu.browser.get('/ops/users')).body, /href="\/ops\/(staff|revenue)"/);
+});
+
+singlePerson('oversight cannot be delayed, pushed off the list or cut short unseen: many actions first do not hold back the notice of the next; the week’s list shows the WHOLE week, in pages; a long text says it was cut and where the rest is; the record is written before the mail', async () => {
+  h = await harness({ fourEyes: false, opsOversightEmails: ['director@oversight.example'] });
+  const admin = await staff();
+  const DIRECTOR = 'director@oversight.example';
+  const again = async () => {
+    await signIn(admin.browser, admin.email, admin.secret);
+    await admin.browser.get('/ops/users');
+  };
+  // THE REAL ONE first (so that it is the oldest), then a flood of 130 password-less high-impact actions in the same hour.
+  await admin.browser.get('/ops/companies/co_northfield');
+  await admin.browser.submit('/ops/companies/co_northfield/margin', { defaultPercent: '2.50', forwardPercent: '', overrides: '', tiers: '' });
+  assert.equal((await admin.browser.submit('/ops/companies/co_northfield/margin')).status, 303);
+  for (let n = 0; n < 65; n += 1) {
+    assert.equal((await admin.act('/ops/users/usr_dana/disable')).status, 303);
+    assert.equal((await admin.act('/ops/users/usr_dana/enable')).status, 303);
+    if (n % 20 === 19) {
+      h.clock.advance(60_000);
+      await again();
+    }
+  }
+  // ...and one more real one after them: its notice is NOT deferred behind the 131 before it. All 132 were sent, none waits.
+  assert.equal((await admin.act('/ops/companies/co_castlebrook/deactivate')).status, 303);
+  await h.mail.pump();
+  const rows = (await h.stores.mail.list()).filter((row) => row.template === 'ops.oversight');
+  assert.deepEqual([rows.length, rows.filter((row) => row.status === 'sent').length, rows.filter((row) => row.deferred).length], [132, 132, 0]);
+  assert.match(h.outbox.sent.filter((message) => message.to === DIRECTOR).at(-1)?.text ?? '', /What: Deactivate company “Castlebrook Imports Ltd”/);
+  // THE WEEK'S LIST: the card shows the latest 20 and SAYS there are more; the page has every one of the 132, 100 to a page.
+  const card = (await admin.browser.get('/ops/users')).body;
+  assert.match(card, /<strong>These are the latest 20\. There are more this week:<\/strong> <a href="\/ops\/high-impact">see every high-impact change of the last 7 days<\/a>/);
+  const count = (body: string) => (body.match(/<tr><td>20\d\d-/g) ?? []).length;
+  const first = (await admin.browser.get('/ops/high-impact')).body;
+  const second = (await admin.browser.get('/ops/high-impact?page=2')).body;
+  assert.deepEqual([count(first), count(second)], [100, 32]);
+  assert.match(first, /<a href="\/ops\/high-impact\?page=2">Older<\/a>/);
+  assert.doesNotMatch(second, /Older<\/a>/);
+  // The first action of all, 131 actions ago, is still there (it used to drop off after 100).
+  assert.doesNotMatch(first, /Change the FX margin/);
+  assert.match(second, /<td>company\.margin<\/td><td>Change the FX margin for company “Northfield Trading Ltd” \(co_northfield\) TO default 2\.50%; forwards as spot \(was default 0\.50%; forwards as spot, the server default\)/);
+  assert.equal((await admin.browser.get('/ops/high-impact?page=3')).status, 200);
+  // A week later none of them is listed (they stay in the audit log).
+  h.clock.advance(7 * 24 * 60 * 60_000 + 1000);
+  await again();
+  assert.equal(count((await admin.browser.get('/ops/high-impact')).body), 0);
+
+  // A LONG TEXT (fifty overrides): the notice begins with the NEW values, is cut, SAYS SO and names the audit entry with all of it.
+  const pairs = ['EUR', 'USD', 'AUD', 'CAD', 'CHF', 'JPY', 'NZD', 'SEK', 'NOK', 'DKK'].flatMap((a) => ['PLN', 'CZK', 'HUF', 'ZAR', 'SGD'].map((b) => `${a}${b} both 0.4${a.charCodeAt(0) % 10}`));
+  assert.equal((await admin.act('/ops/companies/co_castlebrook/reactivate')).status, 303);
+  await admin.browser.get('/ops/companies/co_castlebrook');
+  await admin.browser.submit('/ops/companies/co_castlebrook/margin', { defaultPercent: '0.60', forwardPercent: '', overrides: pairs.join('\n'), tiers: '' });
+  assert.equal((await admin.browser.submit('/ops/companies/co_castlebrook/margin')).status, 303);
+  await h.mail.pump();
+  const long = h.outbox.sent.filter((message) => message.to === DIRECTOR).at(-1)?.text ?? '';
+  assert.match(long, /What: Change the FX margin for company “Castlebrook Imports Ltd” \(co_castlebrook\) TO default 0\.60%; forwards as spot; EURPLN both 0\.4\d%/);
+  assert.match(long, / \[CUT SHORT HERE: \d+ more characters\. The whole of it is in the audit log, entry ops\[\.\]margin\[\.\]changed\]/);
+  const entry = (await audit('ops.oversight'))[0];
+  assert.match(entry?.detail.what ?? '', /\[CUT SHORT HERE: \d+ more characters\. The whole of it is in the audit log, entry ops\.margin\.changed\]$/);
+  assert.match((await audit('ops.margin.changed'))[0]?.detail.to ?? '', /NOKSGD both 0\.4\d%; DKKPLN both/, 'the audit entry it names has all of it');
+
+  // ON RECORD BEFORE THE MAIL: if the notice cannot even be queued, the audit entry (and so the week's list) still exists, and the failure is on record too.
+  const enqueue = h.mail.enqueue.bind(h.mail);
+  h.mail.enqueue = async (request) => {
+    if (request.template === 'ops.oversight') throw new Error('the outbox is not there');
+    return enqueue(request);
+  };
+  const before = (await audit('ops.oversight')).length;
+  assert.equal((await admin.act('/ops/users/usr_dana/disable')).status, 303, 'the action itself is not failed by its notice');
+  h.mail.enqueue = enqueue;
+  assert.equal((await audit('ops.oversight')).length, before + 1);
+  assert.deepEqual((await audit('ops.notice_to_oversight_failed')).map((item) => [item.outcome, item.detail.action]), [['failure', 'client.disable']]);
+});
+
+singlePerson('single-person mode after a switch from two-person mode: a request left INTERRUPTED (approved, not finished) can be closed by any ops admin, whatever its kind and whoever made it; an ops user who did not make it cannot; nothing stays stuck', async () => {
+  h = await harness({ fourEyes: false });
+  const admin = await staff();
+  const olu = await staff('olu@globalconnect.example', 'ops');
+  const pat = await staff('pat@globalconnect.example', 'ops');
+  const stuck = async (id: string, by: Staff, status: 'applying' | 'pending') =>
+    h.stores.ops.approvals.put(id, { id, action: 'client.enable', params: { id: 'usr_dana' }, summary: 'Re-enable client Dana Reid (made in two-person mode)', warnings: [], target: { type: 'client', id: 'usr_dana', label: DANA }, requestedBy: { id: by.id, email: by.email }, requestedAt: h.clock.now, expiresAt: h.clock.now + 60 * 60_000, status, decidedBy: status === 'applying' ? { id: 'ops_gone', email: 'gone@globalconnect.example' } : null, decidedAt: status === 'applying' ? h.clock.now : null });
+  // Made by an ops user, of a kind that is not for ops admins only, approved by somebody who has since left, and interrupted.
+  await stuck('req_stuck1', olu, 'applying');
+  await stuck('req_stuck2', olu, 'applying');
+  assert.match((await admin.browser.get('/ops/users')).body, /<a href="\/ops\/approvals">Approvals<\/a>/, 'it is waiting, so the page is in the navigation');
+  // Another ops user can neither finish nor close it.
+  assert.equal((await pat.act('/ops/approvals/req_stuck1/resume')).status, 403);
+  assert.equal((await pat.act('/ops/approvals/req_stuck1/abandon')).status, 403);
+  // AN OPS ADMIN CAN CLOSE IT (it used to be that nobody could), and it is on record; they do not carry out somebody else's request of this kind.
+  assert.equal((await admin.act('/ops/approvals/req_stuck1/resume')).status, 403);
+  assert.equal((await admin.act('/ops/approvals/req_stuck1/abandon')).status, 303);
+  assert.equal((await h.stores.ops.approvals.get('req_stuck1'))?.status, 'rejected');
+  assert.ok((await audit('ops.approval.abandon')).some((entry) => entry.actor.label === admin.email && entry.detail.request === 'req_stuck1'));
+  // The member of staff who made one can finish it themselves.
+  await h.stores.directory.updateUser('usr_dana', (user) => ({ ...user, disabledAt: 1 }));
+  assert.equal((await olu.act('/ops/approvals/req_stuck2/resume')).status, 303);
+  assert.equal((await h.stores.directory.getUser('usr_dana'))?.disabledAt ?? null, null);
+  // A PENDING one made by an ops user who has left: an ops admin rejects it. Nothing is left waiting, and the page leaves the navigation.
+  await stuck('req_stuck3', pat, 'pending');
+  assert.equal((await admin.act('/ops/approvals/req_stuck3/reject')).status, 303);
+  assert.deepEqual((await h.stores.ops.approvals.list()).map((item) => item.status).sort(), ['approved', 'rejected', 'rejected']);
+  assert.doesNotMatch((await admin.browser.get('/ops/users')).body, /<a href="\/ops\/approvals">Approvals<\/a>/);
+});
