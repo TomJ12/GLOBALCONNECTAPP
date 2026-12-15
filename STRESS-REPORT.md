@@ -7,6 +7,24 @@ marked `todo` (it runs, fails, and does not fail the suite); each is listed unde
 This is a rewrite: the first version of this branch was lost before it was pushed. The areas, the faults and
 their test names are the same; "What differs from the first version" is at the end.
 
+## Status after the fix round (branch `fix-round`)
+
+All five faults and the reset-link note are fixed. The 16 `todo` tests are ordinary tests and pass (80 of 80).
+Three tests were adjusted to the fixes, and the test names below no longer carry `TODO`:
+
+- `FAULT P2: two simultaneous sends ... refused as a duplicate` was rewritten (now `FAULT P2: three sweeps at
+  once send a payment once; and when the provider refuses that one request although the payment exists under
+  its key, the payment is not called failed`): two sends of one payment can no longer be at the provider at
+  the same moment, so the original staging is impossible. The mock gained the outcome `refused_applied`.
+- `payee edited before the approval's check of it`: a payment stopped by the new check at the send already
+  has a send key, so the assertion that a `payee_changed` payment has none was removed (it is still never at
+  the provider).
+- `one signed confirmation submitted 12 times at once`: sending a client activation link now asks for the
+  password, and of twelve password checks at once some are answered 429 before they reach the confirmation;
+  the test accepts 409 or 429 for the eleven that are not carried out.
+
+The rest of this report is as it was written against 8a2576a.
+
 ## Summary
 
 All 8 areas are covered. 80 stress tests in 8 files: 64 pass, 16 are `todo` (expected failures: 15 reproduce

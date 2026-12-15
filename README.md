@@ -257,7 +257,8 @@ npx expo export -p web   # static web build in dist/
 
 cd server
 npm run typecheck
-npm test                 # node:test, 284 tests (about six minutes; the ops console file runs twice, once in each ops mode)
+npm test                 # node:test, 385 tests (about eight minutes; two-person mode is the harness default, and the ops console file also runs in single-person mode)
+npm run test:single      # the same suite with single-person mode as the harness default
 ```
 
 Serve the web build with any static server that falls back to `index.html`, for example
@@ -697,6 +698,22 @@ request checked. (Two approvals arriving together therefore each run the checks;
 window that remains is a change at the provider in the instant between a request's check
 and its commit, which no server-side check can close.)
 
+**The payee is looked at again at every send.** Immediately before the provider is
+asked to make a payment (the first time, and every later attempt after an answer was
+lost or the server restarted) the payee is read from the provider again and compared
+with what the approvers approved. If it has changed or gone, the payment is stopped for
+good (`payee_changed`), nothing is sent, the creator and the approver are told, and the
+audit entry says it was stopped at the send. An approval that is stopped this way is
+answered with `payee_changed`, not with success.
+
+**One send at a time, and a refusal is checked before it is believed.** A payment is
+claimed, in the server process, before anything is waited for: the sweep, a retry and
+people asking about the same payment at the same moment make one request to the
+provider, not several. When the provider refuses the only attempt on record, the server
+first asks the provider, by the payment's key, whether the payment exists; if it does,
+the payment is `sent`, not `failed`. (The claim is per process: with more than one
+server process the idempotency key is what prevents a second payment, as before.)
+
 **Sending exactly once.** In that transaction the payment moves to `sending` and gets an
 idempotency key derived from the held payment's id. The provider is then asked to make
 the payment with that key. If the answer is lost, the server crashes, or the request is
@@ -953,7 +970,12 @@ a margin alone and at once: confirmation page, **no password** (a margin has to 
 changeable at any moment by whoever is in). It is treated as high-impact all the same:
 an audit entry of its own (`ops.margin.changed`, written in the same transaction as
 the change, with who, which company, old and new values), the week's list of
-high-impact changes that every member of staff sees, and the oversight notice. In
+high-impact changes that every member of staff sees, and the oversight notice. The
+confirmation page says the **new value first** and what to look at twice, with old and
+new side by side: any margin of **one percent or more**, a margin that becomes **five
+times** what it was or a fifth of it, and any margin set to **zero** (default, forward,
+a pair's or a tier's). The usual limit is **inclusive**: 3.00% needs the tick-box,
+2.99% does not. In
 **two-person mode** it is a request that a second staff member who is an ops admin
 approves, typing their password again. The confirmation (and the request) show a
 **worked example** at the provider's rate at that moment ("selling GBP 10,000 for USD:
@@ -1197,8 +1219,13 @@ attaching them to companies, role changes, activation links, client authenticato
 resets, re-enabling, company create / rename / re-point, payment-approval rule changes,
 margin changes and staff management. Their **password is asked for again** on the
 confirmation page for staff management, creating or re-pointing a company, a client
-authenticator reset and a change of a payment-approval rule; margin changes and
-everyday actions are confirmation only. Nothing needs a second member of staff to
+authenticator reset, a change of a payment-approval rule, and for the three actions
+that give a person a way in to a client's company: **creating a client user, attaching
+a person to a company (or changing their role there) and sending an activation link**.
+Margin changes and everyday actions are confirmation only. The identity of whoever is
+acting is read again after the password check, immediately before the action is carried
+out: a member of staff disabled, signed out or demoted in the meantime does not get it
+done. Nothing needs a second member of staff to
 exist.
 
 **Say this plainly to whoever decides:** in single-person mode **one staff account, or
@@ -1208,20 +1235,34 @@ company's money as a client would (within the company's own payment-approval rul
 which the same account can also change). Nobody sees it before it happens. What stands
 against that is:
 
+- **The company's own admins are told.** When staff create a client user in a company,
+  attach a person to it, change their role or send them an activation link, every
+  other active client admin of that company gets a security notice (in the app and by
+  email) naming the person and what was done; how many were told is in the audit log
+  (`system.client.company_admins_told`). A company with no other active admin has
+  nobody to tell. Where there is one, somebody outside the console sees a login appear in their
+  company even when no oversight address is set.
 - **The oversight notice.** Set `OPS_OVERSIGHT_EMAILS` to one or more addresses that do
   not belong to the people using the console (typically a director). After every
-  high-impact action (the password-checked ones above, and: a client user created or
-  attached to a company, a client re-enabled, an activation link issued, a margin
-  changed) a short email goes to those addresses: who did what to whom and when, with
+  high-impact action (the password-checked ones above, and: a client re-enabled or
+  disabled, a membership removed, a company renamed, deactivated or reactivated, a
+  margin changed) a short email goes to those addresses: who did what to whom and when, with
   the old and new values where the action has them. It has no link and nothing to
   press. It goes through the mail queue in the security class, which ordinary mail
-  cannot use up. **Staff cannot change or disable it from the console**: it is only in
+  cannot use up, and it is **never held back** by the limits on how much mail one
+  address or the whole server may be sent: many actions first cannot delay the notice
+  of the next. The **new values come first** ("TO ... (was ...)"); a text too long for
+  the notice is never cut short silently: it says how much is missing and names the
+  audit entry that has all of it. The record (`ops.oversight`) is written **before**
+  the email is queued, and a notice that could not be queued is itself on record
+  (`ops.notice_to_oversight_failed`). **Staff cannot change or disable it from the console**: it is only in
   the server's settings. When it is **not set**, every page of the console carries a
   standing warning that single-person mode is on with no oversight address, and the
   start-up log says the same.
 - **The audit log**, and on the console's first page (and under Approvals) the list of
   **high-impact changes in the last 7 days**, for every member of staff
-  (`ops.oversight` entries).
+  (`ops.oversight` entries): the latest 20 on the page, and the **whole week**, 100 to
+  a page, at `/ops/high-impact`. Nothing can be pushed off that list by doing more.
 - **Restricting who can reach `/ops`** (a separate host, an allow-list or VPN in front
   of it: see "Deploying"), a strong password and the authenticator on each staff account.
 - Everything in the list below that does not depend on a second person, which is
@@ -1232,6 +1273,13 @@ against that is:
   the allowed email domains; nobody can demote, disable or reset themselves, and the
   last active ops admin cannot be removed; the stranger's-email-domain flag (now on
   the confirmation page, since there is no approver to show it to); break-glass.
+
+**What the lower `ops` role may do alone in single-person mode is a deliberate
+choice of the owner, not an oversight.** An `ops` user (not an ops admin) MAY change a
+company's margin, change its payment-approval rule (with their password) and reactivate
+a deactivated company, as well as everything about client users. An `ops` user still
+CANNOT manage staff, create a company or re-point one to another provider account, or
+see the Revenue page and its CSV: those stay with ops admins. The tests pin both lists.
 
 **`OPS_APPROVALS=two-person`.** As this console worked before: the sensitive actions
 only make a request, and a different member of staff approves it (an ops admin, with
@@ -1245,7 +1293,9 @@ mode; tests that are about the second person are skipped there, by name).
 requests still waiting: the member of staff who made a request can carry it out
 themselves or cancel it (for the kinds only ops admins decide, an ops admin can carry
 out somebody else's); what a request does is checked again when it is carried out, and
-requests still expire after 24 hours. The Approvals page stays for those, for
+requests still expire after 24 hours. A request left **interrupted** (approved, not
+finished) can be closed by any ops admin, whatever its kind and whoever made it; the
+member of staff who made it can finish or close their own. The Approvals page stays for those, for
 authenticator resets waiting out their delay, and for two-person mode; in single-person
 mode it leaves the navigation while nothing is waiting. (`FOUR_EYES=off|on`, the older
 name of this setting, is still read when `OPS_APPROVALS` is not set.)
@@ -1520,7 +1570,8 @@ the verification really happened. So, for a **client**, an approved reset **wait
    authenticator evidently did not lose it. So does a completed sign-in with a
    recovery code, and the "this was not me" link. Wrong guesses cancel nothing.
 4. **Any ops admin can cancel it** during the delay (one is enough: cancelling is the
-   safe direction), from the Approvals page or the person's page; confirmed and audited.
+   safe direction), and so can the member of staff who scheduled it (asked for or
+   approved it); another `ops` user cannot. This is done from the Approvals page or the person's page; confirmed and audited.
 5. Only when the delay has passed are the credentials cleared and the activation link
    emailed, with a second notice. A check runs every minute and at start-up; a restart
    in the middle finishes the reset at the next run and does not lose or repeat it
@@ -1536,6 +1587,27 @@ before.
 
 `AuditLog` (`server/src/store/types.ts`) has `append` and `query` and nothing that
 changes or removes an entry.
+
+**An ops action's change and its record are one transaction where the change is one
+write.** For these console actions the success entry (`ops.<action>`) is written by the
+store in the transaction that makes the change, so neither exists without the other:
+creating a company, renaming or re-pointing one, its payment-approval rule, its margin,
+deactivating and reactivating it; creating a client user (the person, every membership
+and the entry together), setting and removing a membership, disabling and re-enabling a
+client; changing a staff role, disabling and re-enabling staff; and the creation of a
+staff account with its `ops.staff.new` entry. In two-person mode the approval's own
+entries are written with the request's change of state, as before, and an interrupted
+request that is finished later is not recorded twice. What follows such a change
+(ending sessions, cancelling links, notices) is separate and is done after it.
+**Not in one transaction, and why:** sending an activation link (client or staff) and
+the invitation email of a new member of staff (the change is a link record made by the
+sign-in service plus a queued email, and the entry records what became of the email,
+which is only known afterwards); scheduling or cancelling a client authenticator reset
+and resetting a staff authenticator (done by their own services in several writes, each
+with its own audit entries); unlock and revoke-all-sessions (they delete many rows
+through the sign-in services, which write their own entries). For those the
+`ops.<action>` entry is written immediately after, as before; if that write fails the
+change has been made and the action is answered as failed.
 
 Recorded, each with time, actor, target, action, outcome and source address:
 

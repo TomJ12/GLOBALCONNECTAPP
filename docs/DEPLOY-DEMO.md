@@ -275,6 +275,12 @@ the notice is printed in the log like every other email):
 fly secrets set OPS_OVERSIGHT_EMAILS=director@your-domain.example
 ```
 
+In single-person mode the lower `ops` role may, by the owner's decision, change margins
+and the payment-approval rule and reactivate a company alone; it cannot manage staff,
+create or re-point a company, or see Revenue. Creating a client user, attaching one to a
+company and sending an activation link ask for the staff member's password again, and
+the company's own client admins are told.
+
 To require a second member of staff for sensitive actions instead:
 `fly secrets set OPS_APPROVALS=two-person`. The README section "Ops modes" says what
 each mode does and does not protect against.
