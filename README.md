@@ -257,7 +257,7 @@ npx expo export -p web   # static web build in dist/
 
 cd server
 npm run typecheck
-npm test                 # node:test, 385 tests (about eight minutes; two-person mode is the harness default, and the ops console file also runs in single-person mode)
+npm test                 # node:test, 407 tests (about eight minutes; two-person mode is the harness default, and the ops console file also runs in single-person mode)
 npm run test:single      # the same suite with single-person mode as the harness default
 ```
 
@@ -501,7 +501,10 @@ the invitation still being the same one).
   counters. Limits of this: an attacker on the owner's own network still locks that
   network out for a while; an owner signing in from somewhere new during an attack is
   locked out with everyone else; "has signed in from here before" is a network address,
-  not a device, so it is only as good as the address. Ops can unlock a client; a staff
+  not a device, so it is only as good as the address. A correct code that had already
+  been used is not counted as a wrong one, and taking that count back removes exactly
+  that one attempt: wrong codes sent alongside it stay counted, and a lock they started
+  stays. Ops can unlock a client; a staff
   member is unlocked by a second ops admin's approval or by break-glass.
 - **Rate limits**: each source (an IPv4 address or an IPv6 /64) gets 30 requests a
   minute on the sign-in, activation and step-up routes and the ops console's sign-in
@@ -574,7 +577,14 @@ the invitation still being the same one).
 3. The page the link opens asks for a **current code from the authenticator app, or an
    unused recovery code**, and the new password (same policy as activation). Wrong
    codes count toward the same lock as wrong sign-in codes, and five of them withdraw
-   the link.
+   the link. **One request at a time completes a link.** The link is held by the first
+   request, before any second factor is looked at, so of several completions sent
+   together one takes effect and the others are turned away having spent nothing (no
+   recovery code is used up by a request that could not have taken effect). It is held
+   for half a minute, not deleted: a request that died in the middle, or a form sent
+   twice, is answered "try again in a moment" and the link works again when the hold
+   has run out. A code that was already used, or a try turned away because the account
+   is locked, does not count against the link. The same for staff reset links.
 4. On success: **only the password changes**. The authenticator and the recovery codes
    are never touched by a reset. Every session is ended, the owner is emailed a notice,
    and it is audited (`client.password_reset`).
@@ -704,14 +714,24 @@ lost or the server restarted) the payee is read from the provider again and comp
 with what the approvers approved. If it has changed or gone, the payment is stopped for
 good (`payee_changed`), nothing is sent, the creator and the approver are told, and the
 audit entry says it was stopped at the send. An approval that is stopped this way is
-answered with `payee_changed`, not with success.
+answered with `payee_changed`, not with success. **If the payee cannot be read** at that
+moment (the provider does not answer), nothing is sent either, and that is on record:
+the attempt is closed as not made ("payee could not be read"), the audit log has it,
+and the payment is shown as being checked from the first such failure (the creator is
+told so, and the approver's answer says the same). It is tried again; when the payee
+can be read it is sent as usual. If it still cannot be read when the reconciliation
+window has passed, the payment is closed as failed and its creator told it was not
+sent: it does not stay "being sent" for good, and no longer holds up a re-point of the
+company.
 
 **One send at a time, and a refusal is checked before it is believed.** A payment is
 claimed, in the server process, before anything is waited for: the sweep, a retry and
 people asking about the same payment at the same moment make one request to the
 provider, not several. When the provider refuses the only attempt on record, the server
 first asks the provider, by the payment's key, whether the payment exists; if it does,
-the payment is `sent`, not `failed`. (The claim is per process: with more than one
+the payment is `sent`, not `failed`. If that one look-up cannot be made, the payment is
+being checked, and the first look-up that works settles it at once (there: sent; not
+there: failed); the audit entry says the refusal answered the only attempt. (The claim is per process: with more than one
 server process the idempotency key is what prevents a second payment, as before.)
 
 **Sending exactly once.** In that transaction the payment moves to `sending` and gets an
@@ -973,9 +993,20 @@ the change, with who, which company, old and new values), the week's list of
 high-impact changes that every member of staff sees, and the oversight notice. The
 confirmation page says the **new value first** and what to look at twice, with old and
 new side by side: any margin of **one percent or more**, a margin that becomes **five
-times** what it was or a fifth of it, and any margin set to **zero** (default, forward,
-a pair's or a tier's). The usual limit is **inclusive**: 3.00% needs the tick-box,
-2.99% does not. In
+times** what it was or a fifth of it, and any margin that becomes **zero** (default,
+forward, a pair's or a tier's). What is compared is the margin that **applies** to each
+trade before and after, over the settings of the old and the new configuration alike:
+an override, a forward margin or a tier that is **removed** is cautioned like one that
+is changed, each direction of a pair by itself ("both" narrowed to "sell" leaves
+buying on the default), and a pair is the same pair however it is spelled (GBPUSD sell
+is USDGBP buy). A value that was already zero is not called a change; a change of the
+currency tiers are measured in is said. The usual limit is **inclusive**: 3.00% needs
+the tick-box, 2.99% does not. A **tier amount** is a plain number: one with three
+digits after a dot ("50.000"), with separators ("50,000") or with more decimals than
+its currency has is refused, with what was probably meant. The **oversight notice**
+of a margin change begins with every value that changed (new first), then the highest
+margin after the change and these cautions, then the full description; only that last
+part can be cut, so a changed value is never what is missing. In
 **two-person mode** it is a request that a second staff member who is an ops admin
 approves, typing their password again. The confirmation (and the request) show a
 **worked example** at the provider's rate at that moment ("selling GBP 10,000 for USD:
@@ -1219,13 +1250,21 @@ attaching them to companies, role changes, activation links, client authenticato
 resets, re-enabling, company create / rename / re-point, payment-approval rule changes,
 margin changes and staff management. Their **password is asked for again** on the
 confirmation page for staff management, creating or re-pointing a company, a client
-authenticator reset, a change of a payment-approval rule, and for the three actions
-that give a person a way in to a client's company: **creating a client user, attaching
-a person to a company (or changing their role there) and sending an activation link**.
-Margin changes and everyday actions are confirmation only. The identity of whoever is
-acting is read again after the password check, immediately before the action is carried
-out: a member of staff disabled, signed out or demoted in the meantime does not get it
-done. Nothing needs a second member of staff to
+authenticator reset, a change of a payment-approval rule, and for the actions that
+give a person a way in to a client's company or take away the person who would be told
+of one: **creating a client user, attaching a person to a company (or changing their
+role there), sending an activation link, re-enabling a client user, reactivating a
+company, and removing a client ADMIN from their company**. (The `ops` role may still do
+these; the password is what is added.) Margin changes and everyday actions are
+confirmation only. **Who is acting is checked again where the change is made.** After
+the password check; and then, for every action whose change is one write to the store,
+INSIDE the transaction that makes the change (with the change's audit entry): a member
+of staff disabled, signed out or demoted in the meantime, even during a call to the
+provider that the action makes first (creating or re-pointing a company), gets nothing
+done and no success entry. When a request is approved or finished, the member of staff
+who made it is checked there as well. For the actions whose change is not one store
+write (sending a link, scheduling an authenticator reset, unlock, revoke sessions) the
+same check is made immediately before the change, not in one transaction with it. Nothing needs a second member of staff to
 exist.
 
 **Say this plainly to whoever decides:** in single-person mode **one staff account, or
@@ -1235,23 +1274,34 @@ company's money as a client would (within the company's own payment-approval rul
 which the same account can also change). Nobody sees it before it happens. What stands
 against that is:
 
-- **The company's own admins are told.** When staff create a client user in a company,
-  attach a person to it, change their role or send them an activation link, every
-  other active client admin of that company gets a security notice (in the app and by
-  email) naming the person and what was done; how many were told is in the audit log
-  (`system.client.company_admins_told`). A company with no other active admin has
-  nobody to tell. Where there is one, somebody outside the console sees a login appear in their
-  company even when no oversight address is set.
+- **The company's own admins are told, and so is the person.** When staff create a
+  client user in a company, attach a person to it, change their role, remove them,
+  re-enable them or send them an activation link, every other active client admin of
+  that company gets a security notice (in the app and by email): the person's name and
+  role, the **domain** of their email address (never the address; the name is whatever
+  staff typed, the domain is not), and a note when somebody else in the company already
+  has that name. A person who is attached, removed or given another role is told
+  themselves, so an admin taken out of a company and put back hears of both. How many
+  admins were told is in the audit log (`system.client.company_admins_told`). **When
+  nobody could be told** (the company has no other active admin) that is not passed
+  over: the oversight notice for the action begins "NO CLIENT ADMIN WAS TOLD", and the
+  audit entry says the same. Where there is an admin, somebody outside the console sees
+  a login appear in their company even when no oversight address is set.
 - **The oversight notice.** Set `OPS_OVERSIGHT_EMAILS` to one or more addresses that do
   not belong to the people using the console (typically a director). After every
   high-impact action (the password-checked ones above, and: a client re-enabled or
   disabled, a membership removed, a company renamed, deactivated or reactivated, a
   margin changed) a short email goes to those addresses: who did what to whom and when, with
   the old and new values where the action has them. It has no link and nothing to
-  press. It goes through the mail queue in the security class, which ordinary mail
-  cannot use up, and it is **never held back** by the limits on how much mail one
-  address or the whole server may be sent: many actions first cannot delay the notice
-  of the next. The **new values come first** ("TO ... (was ...)"); a text too long for
+  press. It goes through the mail queue in a class of its own: it is **never held
+  back** by the limits on how much mail one address or the whole server may be sent
+  (many actions first cannot delay the notice of the next), and it is **counted by
+  itself**, so a flood of staff actions cannot use up the security notices of clients
+  either. So that a flood cannot bury one notice: once an address has had 20 notices in
+  the hour, a further one goes out by itself, at once, only if it is the first of its
+  kind of action in that hour; the others are sent together, in an email that still
+  lists every one (what, by whom, when), at once if no such email went in the last five
+  minutes and otherwise when those five minutes are up. None is dropped. The **new values come first** ("TO ... (was ...)"); a text too long for
   the notice is never cut short silently: it says how much is missing and names the
   audit entry that has all of it. The record (`ops.oversight`) is written **before**
   the email is queued, and a notice that could not be queued is itself on record
@@ -1293,7 +1343,8 @@ mode; tests that are about the second person are skipped there, by name).
 requests still waiting: the member of staff who made a request can carry it out
 themselves or cancel it (for the kinds only ops admins decide, an ops admin can carry
 out somebody else's); what a request does is checked again when it is carried out, and
-requests still expire after 24 hours. A request left **interrupted** (approved, not
+requests still expire after 24 hours. A request carried out by the member of staff who
+made it is recorded as approved by **nobody (single-person mode)**, not by themselves. A request left **interrupted** (approved, not
 finished) can be closed by any ops admin, whatever its kind and whoever made it; the
 member of staff who made it can finish or close their own. The Approvals page stays for those, for
 authenticator resets waiting out their delay, and for two-person mode; in single-person
@@ -1500,7 +1551,9 @@ rejections, cancellations and adding a payee.
 - **Ops admins only:** list staff; invite, change role, disable / re-enable, re-issue a
   staff activation link, reset a staff authenticator (all with approval). An admin
   cannot demote, disable or reset themselves, and the last active ops admin cannot be
-  removed.
+  removed: that rule is checked in the transaction that makes the change (a demotion, a
+  disabling, an authenticator reset), so two admins removing each other at the same
+  moment cannot both succeed.
 - **FX margin:** see a company's margin; change it by request, approved by an ops admin
   with their password, with a worked example (see "Client rates and Global Connect's
   margin").
@@ -1597,7 +1650,9 @@ and the entry together), setting and removing a membership, disabling and re-ena
 client; changing a staff role, disabling and re-enabling staff; and the creation of a
 staff account with its `ops.staff.new` entry. In two-person mode the approval's own
 entries are written with the request's change of state, as before, and an interrupted
-request that is finished later is not recorded twice. What follows such a change
+request that is finished later is not recorded twice (looked up by the request's id),
+does not repeat the notices it already sent, and does not move the time at which
+somebody was disabled. What follows such a change
 (ending sessions, cancelling links, notices) is separate and is done after it.
 **Not in one transaction, and why:** sending an activation link (client or staff) and
 the invitation email of a new member of staff (the change is a link record made by the
