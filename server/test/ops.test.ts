@@ -2903,7 +2903,7 @@ test('staff reset link completed 10 times at once with 10 valid recovery codes: 
   assert.ok(link);
   const results = await Promise.allSettled(admin.recoveryCodes.map((code, index) => h.opsAuth.passwordResetComplete(link, code, 'recovery', `ten at once staff password ${index} heron`, '198.51.100.7')));
   assert.equal(results.filter((result) => result.status === 'fulfilled').length, 1, JSON.stringify(results.map((result) => (result.status === 'fulfilled' ? 'done' : (result.reason as { options?: { reason?: string } }).options?.reason))));
-  assert.ok(results.every((result) => result.status === 'fulfilled' || (result.reason as { options?: { reason?: string } }).options?.reason === 'reset_invalid'));
+  assert.ok(results.every((result) => result.status === 'fulfilled' || ['rate_limited', 'reset_invalid'].includes((result.reason as { kind: string; options?: { reason?: string } }).options?.reason ?? (result.reason as { kind: string }).kind)));
   assert.equal((await h.stores.ops.users.get(admin.id))?.recoveryCodeHashes.length, 9, 'one recovery code was spent: the winner’s');
 });
 

@@ -83,3 +83,36 @@ export async function endResetLinks(table: Table<PasswordResetRecord>, userId: s
   await table.mutate(ledgerKey(userId), (current) => (current && ((current.live?.length ?? 0) > 0 || current.current) ? { ...current, current: null, live: [] } : undefined));
   await table.deleteWhere({ userId });
 }
+
+/** How long one completion holds a link. Longer than a completion takes; short enough that a held link nobody is using is soon free again. */
+export const RESET_HOLD_MS = 30_000;
+
+/**
+ * THE LINK IS HELD, by one request, before any second factor is looked at: of several completions that arrive
+ * together one holds it and the others are turned away having spent nothing. It is HELD, NOT DELETED: the row
+ * stays, marked in use for RESET_HOLD_MS. `held`: this request has it. `busy`: another has (until when). `gone`:
+ * there is no such link for this person any more.
+ */
+export async function holdResetLink(table: Table<PasswordResetRecord>, codeKey: string, userId: string, at: number): Promise<{ state: 'held'; link: PasswordResetRecord } | { state: 'busy'; until: number } | { state: 'gone' }> {
+  let result: { state: 'held'; link: PasswordResetRecord } | { state: 'busy'; until: number } | { state: 'gone' } = { state: 'gone' };
+  await table.mutate(codeKey, (current) => {
+    if (!current || current.userId !== userId || current.expiresAt <= at) return undefined;
+    if ((current.inUseUntil ?? 0) > at) {
+      result = { state: 'busy', until: current.inUseUntil as number };
+      return undefined;
+    }
+    const link = { ...current, inUseUntil: at + RESET_HOLD_MS };
+    result = { state: 'held', link };
+    return link;
+  });
+  return result;
+}
+
+/** The second factor was not accepted: the link is free again. A WRONG code is counted against it, and `limit` of them withdraw it. */
+export async function releaseResetLink(table: Table<PasswordResetRecord>, codeKey: string, counts: boolean, limit: number): Promise<void> {
+  await table.mutate(codeKey, (current) => {
+    if (!current) return undefined;
+    const attempts = current.attempts + (counts ? 1 : 0);
+    return attempts >= limit ? null : { ...current, attempts, inUseUntil: null };
+  });
+}

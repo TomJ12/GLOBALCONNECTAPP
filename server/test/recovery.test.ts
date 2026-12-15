@@ -627,7 +627,9 @@ test('one reset link completed 10 times at once with 10 valid recovery codes: ON
   const won = replies.map((reply, index) => (reply.status === 200 ? index : -1)).filter((index) => index >= 0);
   // (It used to be that NOBODY's reset took effect, the link was withdrawn, and the recovery codes of those let through were gone.)
   assert.equal(won.length, 1, JSON.stringify(replies.map((reply) => [reply.status, reasonOf(reply)])));
-  assert.ok(replies.every((reply, index) => index === won[0] || reasonOf(reply) === 'reset_invalid'), JSON.stringify(replies.map((reply) => [reply.status, reasonOf(reply)])));
+  // (Turned away while the winner held the link: "in a moment", or, once it was used, "not valid any more". Neither spends anything.)
+  assert.ok(replies.every((reply, index) => index === won[0] || ['rate_limited', 'reset_invalid'].includes(reasonOf(reply))), JSON.stringify(replies.map((reply) => [reply.status, reasonOf(reply)])));
+  assert.equal(reasonOf(await h.call('POST', '/v1/auth/password-reset/start', { body: { resetCode: link } })), 'reset_invalid', 'used: the link is dead');
   // Exactly ONE recovery code was spent: the winner's.
   assert.equal((await userOf('usr_amira')).recoveryCodeHashes.length, 9);
   await h.stores.auth.attempts.deleteWhere(() => true);
@@ -676,4 +678,61 @@ test('A1, the lockout counter: forgiving one attempt (a correct code used twice)
   }
   assert.ok(wrong <= h.config.lockoutThreshold, `${wrong} wrong step-up codes were checked; the lockout allows ${h.config.lockoutThreshold}`);
   assert.equal((await stepUp('000000')).status, 429);
+});
+
+test('review 11: a reset link is HELD while one request completes it, not deleted: a request that dies in the middle, or the form sent twice, does not cost the person the link; a locked account does not count against it either', async () => {
+  h = await harness();
+  const amira = await h.activate(AMIRA);
+  await request(AMIRA);
+  const link = resetCodeOf(AMIRA);
+  const key = (await h.stores.auth.passwordResets.list()).find((row) => row.userId === 'usr_amira' && !row.asked && !row.live);
+  assert.ok(key);
+  const linkRow = async () => (await h.stores.auth.passwordResets.list()).find((row) => row.userId === 'usr_amira' && !row.asked && !row.live) ?? null;
+  // 1. The request DIES after the second factor was accepted and before the password was written.
+  const updateUser = h.stores.directory.updateUser.bind(h.stores.directory);
+  // (The first write of the person spends the recovery code; the second would write the password.)
+  let writes = 0;
+  h.stores.directory.updateUser = (async (...args: Parameters<typeof updateUser>) => {
+    if ((writes += 1) === 2) throw new Error('the process stopped here');
+    return updateUser(...args);
+  }) as typeof updateUser;
+  assert.equal((await complete(link, amira.recoveryCodes[0] as string, NEW_PASSWORD, 'recovery')).status, 500);
+  h.stores.directory.updateUser = updateUser;
+  // The link is still there (it used to be gone: deleted before the second factor was even looked at).
+  assert.ok(((await linkRow())?.inUseUntil ?? 0) > h.clock.now, 'held, not deleted');
+  // Sent again at once (a double click, a retry): "in a moment", and NOTHING is spent: not the link, not a recovery code.
+  const codesLeft = (await userOf('usr_amira')).recoveryCodeHashes.length;
+  const again = await complete(link, amira.recoveryCodes[1] as string, NEW_PASSWORD, 'recovery');
+  assert.deepEqual([again.status, reasonOf(again)], [429, 'rate_limited']);
+  assert.ok(again.json.error.retryAfterSeconds > 0 && again.json.error.retryAfterSeconds <= 30);
+  assert.equal((await userOf('usr_amira')).recoveryCodeHashes.length, codesLeft);
+  assert.equal((await h.call('POST', '/v1/auth/password-reset/start', { body: { resetCode: link } })).status, 200, 'the page for the link still opens');
+  // Half a minute later the hold has run out by itself, and the same link completes the reset.
+  h.clock.advance(31_000);
+  assert.equal((await complete(link, amira.recoveryCodes[1] as string, NEW_PASSWORD, 'recovery')).status, 200);
+  assert.equal(await linkRow(), null, 'used: gone');
+  assert.equal((await h.login(AMIRA, amira.secret, NEW_PASSWORD)).status, 200);
+
+  // 2. A WRONG code frees the link at once (and is counted); the right one straight after works.
+  h.clock.advance(61 * 60_000);
+  await request(AMIRA);
+  const second = resetCodeOf(AMIRA);
+  assert.equal(reasonOf(await complete(second, '000000')), 'invalid_code');
+  assert.deepEqual([(await linkRow())?.attempts, (await linkRow())?.inUseUntil ?? null], [1, null]);
+
+  // 3. THE ACCOUNT'S CODES ARE LOCKED (wrong codes elsewhere): a completion turned away for that is not a wrong code
+  // for the link, and does not leave it held.
+  const lockout = new Lockout(h.stores.auth.attempts, h.config, () => h.clock.now);
+  let lockedNow = false;
+  for (let n = 0; n < 40 && !lockedNow; n += 1) {
+    const attempt = await lockout.begin('code', 'user:usr_amira', '127.0.0.1', true).catch(() => null);
+    lockedNow = attempt === null || attempt.locked;
+  }
+  assert.ok(lockedNow);
+  const locked = await complete(second, h.freshCode(amira.secret), 'yet another long password 9');
+  assert.equal(locked.status, 429, JSON.stringify(locked.json));
+  assert.deepEqual([(await linkRow())?.attempts, (await linkRow())?.inUseUntil ?? null], [1, null]);
+  // Unlocked: the same link still completes the reset.
+  await h.stores.auth.attempts.deleteWhere(() => true);
+  assert.equal((await complete(second, h.freshCode(amira.secret), 'yet another long password 9')).status, 200);
 });

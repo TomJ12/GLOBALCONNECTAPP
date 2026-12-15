@@ -11,7 +11,7 @@
  * As in the client service, security state is only ever changed through the
  * store's atomic operations.
  */
-import { claimResetLink, endResetLinks, isLiveResetLink, resetLinkSent } from '../auth/resetLedger';
+import { claimResetLink, endResetLinks, holdResetLink, isLiveResetLink, releaseResetLink, resetLinkSent } from '../auth/resetLedger';
 import type { Config } from '../config';
 import { PASSWORD_RESET_TTL_MS, reasonOf, RESET_SEND_WITHIN_MS, secondsToNextCode, SEEN_WRITE_MS, type Invitation } from '../auth/service';
 import type { MailQueue } from '../mail/queue';
@@ -365,15 +365,16 @@ export class OpsAuthService {
   async passwordResetComplete(resetCode: string, code: string, method: 'totp' | 'recovery', password: string, source: string): Promise<void> {
     const { key, user } = await this.passwordReset(resetCode);
     if (passwordProblem(password) !== null) throw new ApiError('validation', { reason: 'weak_password', fields: ['password'] });
-    // The link is taken FIRST, by one request, before any second factor is looked at (as for clients: auth/service.ts).
-    const taken = await this.ops.passwordResets.take(key);
-    if (!taken || taken.userId !== user.id || taken.expiresAt <= this.now()) throw new ApiError('validation', { reason: 'reset_invalid' });
+    // The link is HELD first, by one request, before any second factor is looked at; held, not deleted (as for clients: auth/service.ts).
+    const hold = await holdResetLink(this.ops.passwordResets, key, user.id, this.now());
+    if (hold.state === 'busy') throw new ApiError('rate_limited', { retryAfterSeconds: Math.max(1, Math.ceil((hold.until - this.now()) / 1000)) });
+    if (hold.state === 'gone') throw new ApiError('validation', { reason: 'reset_invalid' });
     let verified: OpsUserRecord;
     try {
       verified = method === 'totp' ? await this.verifyTotp(user, code, 'code', source) : await this.verifyRecoveryCode(user, code, source);
     } catch (error) {
       const counts = reasonOf(error) === 'invalid_code';
-      if (!counts || taken.attempts + 1 < MAX_CHALLENGE_ATTEMPTS) await this.ops.passwordResets.put(key, { ...taken, attempts: taken.attempts + (counts ? 1 : 0) });
+      await releaseResetLink(this.ops.passwordResets, key, counts, MAX_CHALLENGE_ATTEMPTS);
       await this.log('ops.password_reset', 'failure', opsParty(user), source, { stage: 'code', method, reason: reasonOf(error) });
       throw error;
     }

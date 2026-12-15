@@ -134,6 +134,12 @@ export interface PasswordResetRecord {
   /** Wrong second factors entered with this link. At five the link is withdrawn. */
   attempts: number;
   /**
+   * Set while ONE request is completing a reset with this link: until when it is held. Another completion is turned
+   * away meanwhile (and spends nothing). The hold is short and runs out by itself, so a request that died while
+   * holding the link, or a form submitted twice, does not cost the person the link.
+   */
+  inUseUntil?: number | null;
+  /**
    * Only on a person's LEDGER row (auth/resetLedger.ts): who asked for links (when, from which network, and whether
    * the account had signed in from there before), and which links are live. `requests` and `current` are how
    * earlier versions wrote the same row; they are still read.
