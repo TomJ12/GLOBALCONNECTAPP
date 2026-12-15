@@ -2869,3 +2869,18 @@ test('item 8: a change and its record are ONE transaction: when the audit entry 
   }
   log.appendNow = appendNow;
 });
+
+test('staff reset link completed 10 times at once with 10 valid recovery codes: ONE takes effect, and the nine turned away have spent nothing', async () => {
+  h = await harness({}, undefined, { storeLatency: true });
+  const admin = await staff();
+  const browser = new Browser();
+  await browser.get('/ops/forgot');
+  await browser.submit('/ops/forgot', { email: admin.email });
+  await h.opsAuth.settle();
+  const link = /\/ops\/reset#code=([A-Z2-7-]+)/.exec([...h.outbox.sent].reverse().find((item) => item.to === admin.email && /\/ops\/reset#code=/.test(item.text))?.text ?? '')?.[1] ?? '';
+  assert.ok(link);
+  const results = await Promise.allSettled(admin.recoveryCodes.map((code, index) => h.opsAuth.passwordResetComplete(link, code, 'recovery', `ten at once staff password ${index} heron`, '198.51.100.7')));
+  assert.equal(results.filter((result) => result.status === 'fulfilled').length, 1, JSON.stringify(results.map((result) => (result.status === 'fulfilled' ? 'done' : (result.reason as { options?: { reason?: string } }).options?.reason))));
+  assert.ok(results.every((result) => result.status === 'fulfilled' || (result.reason as { options?: { reason?: string } }).options?.reason === 'reset_invalid'));
+  assert.equal((await h.stores.ops.users.get(admin.id))?.recoveryCodeHashes.length, 9, 'one recovery code was spent: the winner’s');
+});
