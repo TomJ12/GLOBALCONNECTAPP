@@ -2862,6 +2862,13 @@ test('item 8: a change and its record are ONE transaction: when the audit entry 
     { action: 'ops.company.deactivate', url: '/ops/companies/co_castlebrook/deactivate', state: async () => ((await company('co_castlebrook')).deactivatedAt ? 'deactivated' : 'active'), after: 'deactivated' },
     { action: 'ops.staff.role', url: `/ops/staff/${third.id}/role`, form: { role: 'ops_admin' }, state: async () => (await h.stores.ops.users.get(third.id))?.role ?? '', after: 'ops_admin' },
     { action: 'ops.staff.disable', url: `/ops/staff/${third.id}/disable`, state: async () => ((await h.stores.ops.users.get(third.id))?.disabledAt ? 'disabled' : 'enabled'), after: 'disabled' },
+    // Giving back, and a rename: the same.
+    { action: 'ops.staff.enable', url: `/ops/staff/${third.id}/enable`, state: async () => ((await h.stores.ops.users.get(third.id))?.disabledAt ? 'disabled' : 'enabled'), after: 'enabled' },
+    { action: 'ops.client.enable', url: '/ops/users/usr_ben/enable', state: async () => ((await h.stores.directory.getUser('usr_ben'))?.disabledAt ? 'disabled' : 'enabled'), after: 'enabled' },
+    { action: 'ops.company.reactivate', url: '/ops/companies/co_castlebrook/reactivate', state: async () => ((await company('co_castlebrook')).deactivatedAt ? 'deactivated' : 'active'), after: 'active' },
+    { action: 'ops.company.edit', url: '/ops/companies/co_northfield', form: { name: 'Northfield Trading Limited', provider: 'provider-a', providerAccountId: 'sample-account-0001', providerContactId: 'sample-contact-0001' }, state: async () => (await company('co_northfield')).name, after: 'Northfield Trading Limited' },
+    // A new member of staff: the account and the entry that says somebody new can act as staff (`ops.staff.new`).
+    { action: 'ops.staff.new', url: '/ops/staff', form: { name: 'New Colleague', email: 'new@globalconnect.example', role: 'ops' }, state: async () => ((await h.stores.ops.users.findByEmail('new@globalconnect.example')) ? 'account' : 'no account'), after: 'account' },
   ];
   // The audit log refuses ONE kind of entry: the success entry of the action under test (as a full disk would refuse any).
   const log = h.stores.audit as unknown as { appendNow(entry: { action: string; outcome: string }): void };
@@ -3217,4 +3224,72 @@ singlePerson('review 3: however a margin change is written, the value that matte
   assert.match(await tier('1000.1234 0.05'), /has more decimal places than GBP has \(2\)/);
   assert.match(await tier('50000.50 0.05'), /name="_confirm"/, 'an amount with the currency’s own decimals is accepted');
   assert.match(await tier('50000 0.05'), /name="_confirm"/);
+});
+
+singlePerson('single-person mode, an interrupted request (the L3 and N10 cases where they exist in this mode): a leftover request carried out by the member of staff who made it and interrupted is neither done twice nor forgotten; finishing it takes the same checks as carrying it out; an old one can only be closed', async () => {
+  h = await harness({ fourEyes: false });
+  const admin = await staff();
+  const olu = await staff('olu@globalconnect.example', 'ops');
+  const pat = await staff('pat@globalconnect.example', 'ops');
+  const leftover = (id: string, email: string) =>
+    h.stores.ops.approvals.put(id, { id, action: 'client.create', params: { name: 'Chidi Eze', email, company1: 'co_northfield', role1: 'creator' }, summary: `Create client user Chidi Eze <${email}> (made in two-person mode)`, warnings: [], target: null, requestedBy: { id: olu.id, email: olu.email }, requestedAt: h.clock.now, expiresAt: h.clock.now + 23 * 60 * 60_000, status: 'pending', decidedBy: null, decidedAt: null });
+  const realMutate = h.stores.ops.approvals.mutate.bind(h.stores.ops.approvals);
+  let crash = true;
+  h.stores.ops.approvals.mutate = (async (key: string, change: (current: unknown) => unknown, auditWith: unknown) =>
+    (realMutate as (...args: unknown[]) => Promise<unknown>)(
+      key,
+      (current: { status?: string } | null) => {
+        const next = change(current) as { status?: string } | null | undefined;
+        if (crash && current?.status === 'applying' && next?.status === 'approved') throw new Error('the process stopped here');
+        return next;
+      },
+      auditWith,
+    )) as typeof realMutate;
+  const people = async (email: string) => (await h.stores.directory.listUsers()).filter((user) => user.email === email).length;
+  const recorded = async (id: string) => (await audit('ops.client.create')).filter((entry) => entry.detail.request === id && entry.outcome === 'success');
+
+  // Carried out by its requester; the process stops after the person was made and before the request was marked done.
+  await leftover('req_one', 'chidi@northfield.example');
+  assert.equal((await olu.act('/ops/approvals/req_one/approve')).status, 500);
+  assert.deepEqual([(await h.stores.ops.approvals.get('req_one'))?.status, await people('chidi@northfield.example')], ['applying', 1]);
+  // The change is on record with itself (one transaction), in the requester's name, approved by nobody.
+  assert.deepEqual((await recorded('req_one')).map((entry) => [entry.actor.label, entry.detail.approvedBy]), [[olu.email, 'nobody (single-person mode)']]);
+  assert.match((await olu.browser.get('/ops/approvals')).body, /Approved, but not finished/);
+  // It cannot be approved, rejected or cancelled as if it were waiting; another ops user can do nothing with it.
+  crash = false;
+  assert.equal((await olu.act('/ops/approvals/req_one/approve')).status, 409);
+  assert.equal((await olu.act('/ops/approvals/req_one/cancel')).status, 409);
+  assert.equal((await pat.act('/ops/approvals/req_one/resume')).status, 403);
+  assert.equal((await pat.act('/ops/approvals/req_one/abandon')).status, 403);
+  // FINISHING it takes the checks of carrying it out: the confirmation page, and the password this kind of action asks for.
+  const page = await olu.browser.post('/ops/approvals/req_one/resume');
+  assert.match(page.body, /It may be partly done\. Carrying it out again repeats only what is missing/);
+  assert.match(page.body, /name="password"/);
+  const wrong = await olu.browser.post('/ops/approvals/req_one/resume', { _confirm: confirmTokenOf(page.body) as string, password: 'not the password' });
+  assert.equal(wrong.status, 400);
+  assert.equal((await h.stores.ops.approvals.get('req_one'))?.status, 'applying');
+  assert.equal((await olu.act('/ops/approvals/req_one/resume')).status, 303);
+  // Done once: one person, one entry for the change, and the request says it was finished later.
+  assert.deepEqual([(await h.stores.ops.approvals.get('req_one'))?.status, await people('chidi@northfield.example'), (await recorded('req_one')).length], ['approved', 1, 1]);
+  assert.deepEqual((await audit('ops.approval.approve')).filter((entry) => entry.detail.request === 'req_one').map((entry) => [entry.detail.resumed, entry.detail.approvedBy]), [['yes', 'nobody (single-person mode)']]);
+  assert.equal((await olu.act('/ops/approvals/req_one/resume')).status, 409);
+
+  // AN OLD ONE (interrupted longer ago than a request lives) can only be closed, by its requester or an ops admin.
+  crash = true;
+  await leftover('req_two', 'second.person@northfield.example');
+  assert.equal((await olu.act('/ops/approvals/req_two/approve')).status, 500);
+  crash = false;
+  h.clock.advance(h.config.approvalTtlMs + 60_000);
+  for (const who of [olu, admin]) {
+    await signIn(who.browser, who.email, who.secret);
+    await who.browser.get('/ops/users');
+  }
+  const old = await olu.act('/ops/approvals/req_two/resume');
+  assert.equal(old.status, 409);
+  assert.match(old.body, /approved too long ago to be finished without looking again/);
+  assert.equal((await olu.act('/ops/approvals/req_two/abandon')).status, 303);
+  assert.equal((await h.stores.ops.approvals.get('req_two'))?.status, 'rejected');
+  assert.deepEqual((await audit('ops.approval.abandon')).filter((entry) => entry.detail.request === 'req_two').map((entry) => [entry.actor.label, entry.detail.note]), [[olu.email, 'closed while being carried out; it may be partly done']]);
+  // Closing undoes nothing, and says so: the person it made is still there.
+  assert.equal(await people('second.person@northfield.example'), 1);
 });

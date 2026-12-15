@@ -672,11 +672,11 @@ test('survivor: a request is decided once and only while it is pending and unexp
   let expireDuring: string | null = null;
   h = await harness({ fourEyes: true }, undefined, {
     storeLatency: true,
-    // "Time passes mid-request": the clock jumps a day at the moment the confirmation is being marked as used.
+    // "Time passes mid-request": the clock jumps at the moment the confirmation is being marked as used.
     storeHook: (operation) => {
       if (expireDuring && operation === expireDuring) {
         expireDuring = null;
-        h.clock.advance(24 * 60 * 60_000);
+        h.clock.advance(2 * 60_000);
       }
     },
   });
@@ -708,11 +708,16 @@ test('survivor: a request is decided once and only while it is pending and unexp
   // The request runs out while the approval is in progress (after the page checked it, before the decision is written).
   const sent = h.outbox.sent.length;
   const late = await ask();
+  // (The request has one minute left, and two minutes pass: the approver's own session is still good, so what refuses
+  // this is the check of the request's expiry made in the transaction that decides it, and nothing else.)
+  await h.stores.ops.approvals.mutate(late, (current) => (current ? { ...current, expiresAt: h.clock.now + 60_000 } : undefined));
   const press = await ready(one, `/ops/approvals/${late}/approve`);
   expireDuring = 'mutate';
   const reply = await press();
-  // (Refused as run out, or, since a day has gone by on the clock, because the approver's own session has ended: the actor is read again just before anything is done.)
-  assert.ok([401, 409].includes(reply.status), String(reply.status));
+  assert.equal(expireDuring, null, 'the clock moved during the request');
+  assert.equal(reply.status, 409, reply.body.slice(-300));
+  assert.match(reply.body, /no longer waiting for a decision|expired/i);
+  assert.equal((await one.browser.get('/ops/users')).status, 200, 'the approver is still signed in');
   assert.equal(h.outbox.sent.length, sent);
   assert.notEqual((await h.stores.ops.approvals.get(late))?.status, 'approved');
 });
