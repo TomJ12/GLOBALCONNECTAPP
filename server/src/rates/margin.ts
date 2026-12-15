@@ -351,29 +351,92 @@ export const MARGIN_NOTABLE_BPS = 100;
 /** A change by this factor or more, either way, is pointed out with the old and the new value side by side. */
 export const MARGIN_BIG_CHANGE = 5;
 
+/** One setting of a margin configuration, before and after a change. `was`/`now`: the margin that APPLIES (basis points). */
+export interface MarginChange {
+  what: string;
+  was: number;
+  now: number;
+  /** Whether the setting exists by itself (an override, a forward margin, a tier) or the value is what applies without it. */
+  wasSet: boolean;
+  nowSet: boolean;
+}
+
 /**
- * What the person confirming a margin change should look at twice. Each named value (the default, forwards, each
- * pair override, each tier) is compared with what it was: at or above 1.00%; five times or more what it was, or a
- * fifth or less; and ZERO, where Global Connect earns nothing on those trades.
+ * EVERY SETTING OF EITHER CONFIGURATION, with the margin that applied before and applies now. Over the UNION of the
+ * old and the new settings, so that a setting that was REMOVED is compared too (an override taken away puts the
+ * pair on the default), and by the trade a setting is about, not by how it was typed: a pair in either spelling
+ * (selling the base of GBPUSD is buying the base of USDGBP) and each direction of a "both" by itself. A tier is
+ * compared at the amount it starts from: what applied to a trade of that size before, and what applies now.
+ */
+export function marginChanges(before: MarginConfig, after: MarginConfig): MarginChange[] {
+  const changes: MarginChange[] = [{ what: 'The default margin', was: before.defaultBps, now: after.defaultBps, wasSet: true, nowSet: true }];
+  if (before.forwardBps !== null || after.forwardBps !== null) {
+    changes.push({ what: 'The margin for forward contracts', was: before.forwardBps ?? before.defaultBps, now: after.forwardBps ?? after.defaultBps, wasSet: before.forwardBps !== null, nowSet: after.forwardBps !== null });
+  }
+  // Pair overrides, by canonical pair and direction.
+  const byTrade = (config: MarginConfig): Map<string, number> => {
+    const map = new Map<string, number>();
+    for (const item of config.overrides) for (const direction of item.direction === 'both' ? (['sell', 'buy'] as const) : [item.direction]) map.set(canonical(item.pair, direction), item.bps);
+    return map;
+  };
+  const [oldTrades, newTrades] = [byTrade(before), byTrade(after)];
+  const trades = [...new Set([...newTrades.keys(), ...oldTrades.keys()])];
+  const tradeChange = (key: string) => ({ was: oldTrades.get(key) ?? before.defaultBps, now: newTrades.get(key) ?? after.defaultBps, wasSet: oldTrades.has(key), nowSet: newTrades.has(key) });
+  const done = new Set<string>();
+  for (const key of trades) {
+    if (done.has(key)) continue;
+    const [pair = '', direction = 'sell'] = key.split(':');
+    const otherKey = `${pair}:${direction === 'sell' ? 'buy' : 'sell'}`;
+    const [one, other] = [tradeChange(key), tradeChange(otherKey)];
+    // Both directions of a pair, when they are set and moved alike, are one line.
+    const alike = trades.includes(otherKey) && one.was === other.was && one.now === other.now && one.wasSet === other.wasSet && one.nowSet === other.nowSet;
+    if (alike) done.add(otherKey);
+    done.add(key);
+    changes.push({ what: `The margin for ${pair} (${alike ? 'both' : direction})`, ...one });
+  }
+  // Tiers, by the amount each starts from, in its currency.
+  const [oldCurrency, newCurrency] = [before.tierCurrency ?? DEFAULT_TIER_CURRENCY, after.tierCurrency ?? DEFAULT_TIER_CURRENCY];
+  const at = (config: MarginConfig, currency: string, amount: string): { bps: number; set: boolean } => {
+    if ((config.tierCurrency ?? DEFAULT_TIER_CURRENCY) !== currency) return { bps: config.defaultBps, set: false };
+    const tier = [...config.tiers].reverse().find((item) => new Big(amount).gte(item.fromAmount));
+    return { bps: tier ? tier.bps : config.defaultBps, set: config.tiers.some((item) => new Big(item.fromAmount).eq(amount)) };
+  };
+  const starts = [...after.tiers.map((item) => `${newCurrency} ${item.fromAmount}`), ...before.tiers.map((item) => `${oldCurrency} ${item.fromAmount}`)];
+  for (const start of [...new Set(starts)]) {
+    const [currency = '', amount = '0'] = start.split(' ');
+    const [old, next] = [at(before, currency, amount), at(after, currency, amount)];
+    changes.push({ what: `The margin from ${start}`, was: old.bps, now: next.bps, wasSet: old.set, nowSet: next.set });
+  }
+  return changes;
+}
+/** Those that are not as they were: a different margin applies, or the setting itself was added or removed. */
+export const changedMargins = (before: MarginConfig, after: MarginConfig): MarginChange[] => marginChanges(before, after).filter((item) => item.was !== item.now || item.wasSet !== item.nowSet);
+/** "The margin for GBPUSD (sell) TO 19.99% (was 0.50%)": one changed setting, new value first. */
+export const describeMarginChange = (item: MarginChange): string =>
+  `${item.what} TO ${marginPercent(item.now)}${item.nowSet ? '' : ' (its own setting is removed: what applies without it)'} (was ${marginPercent(item.was)}${item.wasSet ? '' : ', not set by itself'})`;
+/** The highest margin anywhere in a configuration. */
+export const highestMargin = (config: MarginConfig): number => Math.max(config.defaultBps, config.forwardBps ?? 0, ...config.overrides.map((item) => item.bps), ...config.tiers.map((item) => item.bps));
+
+/**
+ * What the person confirming a margin change should look at twice. Every setting of the old AND the new
+ * configuration (`marginChanges`) is compared with what applied before: at or above 1.00%; five times or more what
+ * it was, or a fifth or less; and ZERO, where Global Connect earns nothing on those trades. A setting that was
+ * removed is compared like any other, and nothing is said about a value that is as it was.
  */
 export function marginCautions(before: MarginConfig, after: MarginConfig): string[] {
-  const named = (config: MarginConfig): Map<string, number> =>
-    new Map<string, number>([
-      ['The default margin', config.defaultBps],
-      ...(config.forwardBps === null ? [] : ([['The margin for forward contracts', config.forwardBps]] as [string, number][])),
-      ...config.overrides.map((item): [string, number] => [`The margin for ${item.pair} (${item.direction})`, item.bps]),
-      ...config.tiers.map((item): [string, number] => [`The margin from ${config.tierCurrency ?? DEFAULT_TIER_CURRENCY} ${item.fromAmount}`, item.bps]),
-    ]);
-  const [old, now] = [named(before), named(after)];
   const cautions: string[] = [];
-  for (const [what, bps] of now) {
-    // What it is compared with: the same setting before, or (a setting that did not exist) the default it replaces.
-    const was = old.get(what) ?? before.defaultBps;
+  for (const item of marginChanges(before, after)) {
+    const { was, now: bps } = item;
+    if (bps === was) continue;
+    const what = item.nowSet ? item.what : `${item.what} (its own setting is removed)`;
     const beside = `now ${marginPercent(bps)}, was ${marginPercent(was)}`;
     if (bps === 0) cautions.push(`${what} becomes ZERO (${beside}): Global Connect earns nothing on the conversions it applies to.`);
-    else if (bps >= MARGIN_NOTABLE_BPS && bps !== was) cautions.push(`${what} is ${marginPercent(bps)}, which is one percent or more (${beside}). Margins are typed as percentages: 0.50 is half of one percent. Check this is what you mean.`);
+    else if (bps >= MARGIN_NOTABLE_BPS) cautions.push(`${what} is ${marginPercent(bps)}, which is one percent or more (${beside}). Margins are typed as percentages: 0.50 is half of one percent. Check this is what you mean.`);
     if (bps !== 0 && was !== 0 && (bps >= was * MARGIN_BIG_CHANGE || bps * MARGIN_BIG_CHANGE <= was)) cautions.push(`${what} changes ${bps > was ? `to ${new Big(bps).div(was).round(1).toString()} times what it was` : `to ${new Big(was).div(bps).round(1).toString()} times LESS than it was`}: ${beside}.`);
     if (bps !== 0 && was === 0) cautions.push(`${what} was zero and becomes ${marginPercent(bps)}.`);
+  }
+  if ((before.tierCurrency ?? DEFAULT_TIER_CURRENCY) !== (after.tierCurrency ?? DEFAULT_TIER_CURRENCY) && (before.tiers.length > 0 || after.tiers.length > 0)) {
+    cautions.push(`Tier amounts are now measured in ${after.tierCurrency ?? DEFAULT_TIER_CURRENCY} (they were in ${before.tierCurrency ?? DEFAULT_TIER_CURRENCY}): every tier applies from a different size of trade than before.`);
   }
   return cautions;
 }

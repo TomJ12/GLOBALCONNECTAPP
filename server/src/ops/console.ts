@@ -55,7 +55,7 @@ import { approvalsRequiredOf, StoreConflict, type ApprovalRecord, type Approvals
 import { isActiveStaff, opsParty, type OpsAuthService, type OpsContext } from './auth';
 import { h, Html, layout, qrSvg, when } from './html';
 import { currencyDecimals } from '@/lib/money';
-import { checkMarginConfig, DEFAULT_TIER_CURRENCY, describeMargin, MARGIN_USUAL_MAX_BPS, marginCautions, MarginError, marginPercent, parseMarginPercent, workedExample, type MarginConfig, type MarginOverride } from '../rates/margin';
+import { changedMargins, checkMarginConfig, DEFAULT_TIER_CURRENCY, describeMargin, describeMarginChange, highestMargin, MARGIN_USUAL_MAX_BPS, marginCautions, MarginError, marginPercent, parseMarginPercent, workedExample, type MarginConfig, type MarginOverride } from '../rates/margin';
 import { DELIVERY_WORDS, mailedDetail } from '../mail/queue';
 import { marginConfigOf, type ClientRates } from '../rates/service';
 import type { Notifier } from '../notify/notifier';
@@ -289,6 +289,8 @@ export async function registerOps(app: FastifyInstance, deps: OpsDeps): Promise<
         /** One line for the approver. */
         summary: string;
         warnings?: string[];
+        /** What the oversight notice (and its record) says FIRST and never cuts short: the values that changed. */
+        lead?: string;
       }
       interface Actors {
         requester: OpsUserRecord;
@@ -512,14 +514,18 @@ export async function registerOps(app: FastifyInstance, deps: OpsDeps): Promise<
        */
       const isHighImpact = (def: ActionDef, params: Record<string, string>): boolean => def.oversight === true || flagOf(def.password, params);
       const OVERSIGHT_TEXT = 900;
+      /** Room for every changed value of the largest margin configuration there can be (50 pairs, 10 tiers). */
+      const OVERSIGHT_LEAD = 12_000;
       /** Where the full record of an action is, by name: said whenever an oversight text had to be cut short. */
       const auditNameOf = (def: ActionDef): string => (def.name === 'company.margin' ? 'ops.margin.changed' : `ops.${def.name}`);
-      const oversee = async (def: ActionDef, params: Record<string, string>, summary: string, by: OpsUserRecord, approver: OpsUserRecord | null, target: AuditParty | null, source: string): Promise<void> => {
+      const oversee = async (def: ActionDef, params: Record<string, string>, summary: string, by: OpsUserRecord, approver: OpsUserRecord | null, target: AuditParty | null, source: string, lead: string | null = null): Promise<void> => {
         if (!isHighImpact(def, params)) return;
         const at = now();
         // NEVER CUT SHORT SILENTLY: a text that does not fit says so, and names the audit entry that has all of it.
         const whole = plainText(summary, 20_000);
-        const what = whole.length <= OVERSIGHT_TEXT ? whole : `${whole.slice(0, OVERSIGHT_TEXT)} [CUT SHORT HERE: ${whole.length - OVERSIGHT_TEXT} more characters. The whole of it is in the audit log, entry ${auditNameOf(def)}]`;
+        const rest = whole.length <= OVERSIGHT_TEXT ? whole : `${whole.slice(0, OVERSIGHT_TEXT)} [CUT SHORT HERE: ${whole.length - OVERSIGHT_TEXT} more characters. The whole of it is in the audit log, entry ${auditNameOf(def)}]`;
+        // `lead` (the values that changed) comes first and is NOT cut: whatever else is long, a changed value is never what is missing.
+        const what = lead ? `${plainText(lead, OVERSIGHT_LEAD)} ${rest}` : rest;
         const to = config.opsOversightEmails;
         // ON RECORD FIRST, then the email: whatever becomes of the mail, the audit entry (and with it the week's list) exists.
         try {
@@ -599,7 +605,7 @@ export async function registerOps(app: FastifyInstance, deps: OpsDeps): Promise<
             const applied = await def.apply(prepared.params, { requester: ctx.user, approver: null, source, record: recorded.record, recheck });
             const about = applied.target ?? target;
             if (about) aim(about);
-            await oversee(def, prepared.params, applied.note ? `${applied.note} ${prepared.summary}` : prepared.summary, ctx.user, null, about, source);
+            await oversee(def, prepared.params, applied.note ? `${applied.note} ${prepared.summary}` : prepared.summary, ctx.user, null, about, source, prepared.lead ?? null);
             return { detail: applied.detail, redirect: applied.redirect, audited: recorded.state.written };
           }
           const request: ApprovalRecord = {
@@ -608,6 +614,7 @@ export async function registerOps(app: FastifyInstance, deps: OpsDeps): Promise<
             params: prepared.params,
             summary: prepared.summary,
             warnings: prepared.warnings ?? [],
+            ...(prepared.lead ? { lead: prepared.lead } : {}),
             target,
             requestedBy: person(ctx.user),
             requestedAt: now(),
@@ -1082,7 +1089,7 @@ export async function registerOps(app: FastifyInstance, deps: OpsDeps): Promise<
               : null,
         );
         if (done?.status !== 'approved') throw new OpsError('This request is no longer being carried out.', 409, 'not_pending');
-        await oversee(def, item.params, applied.note ? `${applied.note} ${item.summary}` : item.summary, requester, alone ? null : approver, target, source);
+        await oversee(def, item.params, applied.note ? `${applied.note} ${item.summary}` : item.summary, requester, alone ? null : approver, target, source, item.lead ?? null);
       };
       /** How often this approver has been the one to approve this requester lately. Shown to the approver, and kept with the approval. */
       const pairHistory = async (requesterId: string, approverId: string): Promise<{ byRequester: number; byPair: number; flag: boolean }> => {
@@ -1549,7 +1556,18 @@ export async function registerOps(app: FastifyInstance, deps: OpsDeps): Promise<
           }),
           tiers: lines('tiers').map((line) => {
             const match = /^(\d+(?:\.\d+)?)\s+(\S+(?: %)?)$/.exec(line);
-            if (!match) throw new OpsError(`“${line.slice(0, 40)}” is not a tier. Write the amount it starts from, then the percentage: 50000 0.35`);
+            if (!match) {
+              const grouped = /^(\d{1,3}(?:[, ]\d{3})+)\s/.exec(line);
+              if (grouped) throw new OpsError(`“${line.slice(0, 40)}” is not a tier: the amount is written without separators. If you mean ${(grouped[1] ?? '').replace(/[, ]/g, '')}, write ${(grouped[1] ?? '').replace(/[, ]/g, '')}.`);
+              throw new OpsError(`“${line.slice(0, 40)}” is not a tier. Write the amount it starts from, then the percentage: 50000 0.35`);
+            }
+            // A dot in an amount is the DECIMAL point. "50.000" would be a tier from fifty, when fifty thousand was
+            // almost certainly meant; an amount cannot have more decimals than its currency either.
+            const [whole = '', decimals = ''] = (match[1] ?? '').split('.');
+            const currency = (text(input, 'tierCurrency') || DEFAULT_TIER_CURRENCY).toUpperCase();
+            const places = /^[A-Z]{3}$/.test(currency) ? currencyDecimals(currency) : 2;
+            if (decimals.length === 3) throw new OpsError(`The tier amount “${match[1] ?? ''}” has three digits after the dot. A dot is the decimal point here, so this would be a tier from ${whole}. If you mean ${whole}${decimals}, write ${whole}${decimals} (no separators).`);
+            if (decimals.length > places) throw new OpsError(`The tier amount “${match[1] ?? ''}” has more decimal places than ${currency} has (${String(places)}). Write the amount as a plain number, like 50000.`);
             return { fromAmount: match[1] ?? '', bps: bps(match[2] ?? '', `The margin from ${match[1] ?? ''}`) };
           }),
           tierCurrency: (text(input, 'tierCurrency') || DEFAULT_TIER_CURRENCY).toUpperCase(),
@@ -1601,12 +1619,16 @@ export async function registerOps(app: FastifyInstance, deps: OpsDeps): Promise<
           const warnings = [config.fourEyes ? 'Every conversion this company’s people book from the moment this is approved is priced with the new margin.' : 'Every conversion this company’s people book from the moment you confirm is priced with the new margin. Nobody else approves this: it is recorded in your name and shown to the other staff.', `A quote one of them is holding from before the change cannot be booked: they are told it has expired and get a new one at the new margin.`];
           const highest = Math.max(wanted.defaultBps, wanted.forwardBps ?? 0, ...wanted.overrides.map((item) => item.bps), ...wanted.tiers.map((item) => item.bps));
           if (highest >= MARGIN_USUAL_MAX_BPS) warnings.push(`This sets a margin of ${marginPercent(highest)}, at or above the usual limit of ${marginPercent(MARGIN_USUAL_MAX_BPS)}. It was asked for explicitly.`);
-          warnings.push(...marginCautions(current, wanted));
+          const cautions = marginCautions(current, wanted);
+          warnings.push(...cautions);
+          const changed = changedMargins(current, wanted);
           if (rates.appliedBy(company) === 'provider') warnings.push('For this company’s provider the margin is applied BY THE PROVIDER (MARGIN_APPLIED_BY_… = provider). This configuration is stored but is NOT used to price anything while that is so.');
           return {
             params: { id: company.id, config: JSON.stringify(wanted), from: JSON.stringify(current), allowHigh: allowHigh ? 'yes' : 'no' },
             summary: `Change the FX margin for company ${describe(company)} TO ${describeMargin(wanted)} (was ${describeMargin(current)}${record ? '' : ', the server default'}). Worked example at the provider’s rate ${config.fourEyes ? 'when this was requested' : 'now'}: ${examples.join('; ')}.`,
             warnings,
+            // FIRST in the oversight notice, and never cut: each value that changed (new first), the highest margin now, and what to look at twice.
+            lead: `FX margin of company ${describe(company)}. CHANGED: ${changed.length > 0 ? changed.map(describeMarginChange).join('; ') : 'nothing'}. HIGHEST margin after the change: ${marginPercent(highestMargin(wanted))}.${cautions.length > 0 ? ` ${cautions.join(' ')}` : ''} IN FULL:`,
           };
         },
         async apply(params, actors) {

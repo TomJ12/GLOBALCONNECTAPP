@@ -4,7 +4,7 @@ import { test } from 'node:test';
 
 import Big from 'big.js';
 
-import { canonicalTrade, checkMarginConfig, describeMargin, clientRate, clientTermsOf, directionOf, effectiveBps, indicativePair, indicativeRate, marginCautions, MarginError, marginBps, marginPercent, parseMarginPercent, rateDecimals, tierAmountOf, workedExample, type MarginConfig, type ProviderTerms } from '../src/rates/margin';
+import { canonicalTrade, checkMarginConfig, describeMargin, clientRate, clientTermsOf, directionOf, effectiveBps, indicativePair, indicativeRate, changedMargins, describeMarginChange, highestMargin, marginCautions, MarginError, marginBps, marginPercent, parseMarginPercent, rateDecimals, tierAmountOf, workedExample, type MarginConfig, type ProviderTerms } from '../src/rates/margin';
 
 const config = (extra: Partial<MarginConfig> = {}): MarginConfig => ({ defaultBps: 50, forwardBps: null, overrides: [], tiers: [], tierCurrency: 'GBP', ...extra });
 const sellGbp = (amount: string, rate = '1.2500'): ProviderTerms => ({ sellCurrency: 'GBP', buyCurrency: 'USD', sellAmount: amount, buyAmount: new Big(amount).times(rate).round(2, Big.roundDown).toFixed(2), fixedSide: 'sell', rateBase: 'GBP', rateQuote: 'USD', rate });
@@ -241,4 +241,38 @@ test('the usual limit is INCLUSIVE (3.00% needs the tick-box, 2.99% does not), a
   assert.deepEqual(marginCautions(base, { ...base, defaultBps: 0, forwardBps: 0, overrides: [{ pair: 'EURUSD', direction: 'both', bps: 0 }] }).map((line) => line.replace(/ \(now.*$/, '')), ['The default margin becomes ZERO', 'The margin for forward contracts becomes ZERO', 'The margin for EURUSD (both) becomes ZERO']);
   assert.deepEqual(marginCautions(base, { ...base, tiers: [{ fromAmount: '50000', bps: 0 }] }), ['The margin from GBP 50000 becomes ZERO (now 0.00%, was 0.50%): Global Connect earns nothing on the conversions it applies to.']);
   assert.deepEqual(marginCautions({ ...base, defaultBps: 0 }, { ...base, defaultBps: 40 }), ['The default margin was zero and becomes 0.40%.']);
+});
+
+test('review 9: cautions compare what APPLIES to each trade before and after, over the settings of BOTH configurations: a removed override, forward margin or tier, “both” narrowed to one direction and a pair re-spelled are all cautioned; a value that was already zero is not called a change', () => {
+  const base: MarginConfig = { defaultBps: 50, forwardBps: null, overrides: [], tiers: [], tierCurrency: 'GBP' };
+  // An override of 0.05% is REMOVED: the pair goes to the default, ten times as much.
+  assert.deepEqual(marginCautions({ ...base, overrides: [{ pair: 'GBPUSD', direction: 'sell', bps: 5 }] }, base), ['The margin for GBPUSD (sell) (its own setting is removed) changes to 10 times what it was: now 0.50%, was 0.05%.']);
+  // An override of 2.50% removed, default 0.10%: twenty-five times less.
+  assert.deepEqual(marginCautions({ ...base, defaultBps: 10, overrides: [{ pair: 'GBPUSD', direction: 'both', bps: 250 }] }, { ...base, defaultBps: 10 }), ['The margin for GBPUSD (both) (its own setting is removed) changes to 25 times LESS than it was: now 0.10%, was 2.50%.']);
+  // The forward margin removed: forwards are priced as spot again.
+  assert.deepEqual(marginCautions({ ...base, forwardBps: 10 }, base), ['The margin for forward contracts (its own setting is removed) changes to 5 times what it was: now 0.50%, was 0.10%.']);
+  // A tier removed.
+  assert.deepEqual(marginCautions({ ...base, tiers: [{ fromAmount: '50000', bps: 5 }] }, base), ['The margin from GBP 50000 (its own setting is removed) changes to 10 times what it was: now 0.50%, was 0.05%.']);
+  // "both" at 0.05% becomes "sell" at 0.50%: selling is ten times as much, and BUYING (no longer covered) is too.
+  assert.deepEqual(marginCautions({ ...base, overrides: [{ pair: 'GBPUSD', direction: 'both', bps: 5 }] }, { ...base, overrides: [{ pair: 'GBPUSD', direction: 'sell', bps: 50 }] }), [
+    'The margin for GBPUSD (sell) changes to 10 times what it was: now 0.50%, was 0.05%.',
+    'The margin for GBPUSD (buy) (its own setting is removed) changes to 10 times what it was: now 0.50%, was 0.05%.',
+  ]);
+  // The same trade under its other spelling: selling the base of GBPUSD is buying the base of USDGBP.
+  assert.deepEqual(marginCautions({ ...base, overrides: [{ pair: 'GBPUSD', direction: 'sell', bps: 5 }] }, { ...base, overrides: [{ pair: 'USDGBP', direction: 'buy', bps: 50 }] }), ['The margin for GBPUSD (sell) changes to 10 times what it was: now 0.50%, was 0.05%.']);
+  // A tier that starts from 5 instead of 50000: trades from 5 up used to be on the default.
+  assert.deepEqual(marginCautions({ ...base, tiers: [{ fromAmount: '50000', bps: 10 }] }, { ...base, tiers: [{ fromAmount: '5', bps: 10 }] }), ['The margin from GBP 5 changes to 5 times LESS than it was: now 0.10%, was 0.50%.']);
+  // The currency tiers are measured in changes: said.
+  assert.deepEqual(marginCautions({ ...base, tiers: [{ fromAmount: '50000', bps: 40 }] }, { ...base, tierCurrency: 'JPY', tiers: [{ fromAmount: '50000', bps: 40 }] }), ['Tier amounts are now measured in JPY (they were in GBP): every tier applies from a different size of trade than before.']);
+  // ZERO that was already zero is not a change; a new setting beside it is compared with the zero it replaces.
+  assert.deepEqual(marginCautions({ ...base, defaultBps: 0 }, { ...base, defaultBps: 0, forwardBps: 20 }), ['The margin for forward contracts was zero and becomes 0.20%.']);
+  assert.deepEqual(marginCautions({ ...base, defaultBps: 0 }, { ...base, defaultBps: 0 }), []);
+  // Nothing changed, nothing said; and an unchanged override under a changed default is not blamed.
+  assert.deepEqual(marginCautions({ ...base, overrides: [{ pair: 'EURUSD', direction: 'both', bps: 150 }] }, { ...base, defaultBps: 60, overrides: [{ pair: 'EURUSD', direction: 'both', bps: 150 }] }), []);
+  // What changed, new value first, for the oversight notice.
+  assert.deepEqual(changedMargins(base, { ...base, overrides: [{ pair: 'USDGBP', direction: 'buy', bps: 1999 }, { pair: 'EURUSD', direction: 'both', bps: 50 }] }).map(describeMarginChange), [
+    'The margin for GBPUSD (sell) TO 19.99% (was 0.50%, not set by itself)',
+    'The margin for EURUSD (both) TO 0.50% (was 0.50%, not set by itself)',
+  ]);
+  assert.equal(highestMargin({ ...base, forwardBps: 70, tiers: [{ fromAmount: '1', bps: 45 }], overrides: [{ pair: 'EURUSD', direction: 'buy', bps: 120 }] }), 120);
 });

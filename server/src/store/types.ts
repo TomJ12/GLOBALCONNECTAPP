@@ -297,6 +297,8 @@ export interface ApprovalRecord {
   params: Record<string, string>;
   /** One line for the approver: what will happen. */
   summary: string;
+  /** What the oversight notice says first and never cuts short (the values that changed), when the action has one. */
+  lead?: string;
   /** Consequences the approver must see (for example sessions that will be ended). */
   warnings: string[];
   target: AuditParty | null;

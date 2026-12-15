@@ -2249,7 +2249,7 @@ singlePerson('ops: ONE member of staff changes a company’s FX margin, in perce
   assert.match((await pat.browser.get('/ops/companies/co_northfield')).body, /name="defaultPercent"[^>]*value="0\.80">[^]*name="forwardPercent"[^>]*value="1\.20">[^]*>GBPUSD sell 0\.40\nEURUSD both 0\.35<\/textarea>[^]*>50000 0\.60<\/textarea>/);
   // THE OTHER STAFF ARE SHOWN IT: the week's high-impact changes, with who and when, on the console's first page (and on Approvals).
   for (const path of ['/ops/users', '/ops/approvals']) {
-    assert.match((await admin.browser.get(path)).body, new RegExp(`<h2>High-impact changes in the last 7 days</h2>[^]*<td>${olu.email}</td><td>Change the FX margin for company “Northfield Trading Ltd” \\(co_northfield\\) TO default 0\\.80%; forwards 1\\.20%; GBPUSD sell 0\\.40%; EURUSD both 0\\.35%; from GBP 50000: 0\\.60% \\(was default 0\\.50%; forwards as spot, the server default\\)\\.`), path);
+    assert.match((await admin.browser.get(path)).body, new RegExp(`<h2>High-impact changes in the last 7 days</h2>[^]*<td>${olu.email}</td><td>FX margin of company “Northfield Trading Ltd” \\(co_northfield\\)\\. CHANGED: The default margin TO 0\\.80% \\(was 0\\.50%\\); The margin for forward contracts TO 1\\.20% \\(was 0\\.50%, not set by itself\\); [^<]* HIGHEST margin after the change: 1\\.20%\\. [^<]* IN FULL: Change the FX margin for company “Northfield Trading Ltd” \\(co_northfield\\) TO default 0\\.80%; forwards 1\\.20%; GBPUSD sell 0\\.40%; EURUSD both 0\\.35%; from GBP 50000: 0\\.60% \\(was default 0\\.50%; forwards as spot, the server default\\)\\.`), path);
   }
   assert.match((await pat.browser.get('/ops/users')).body, /High-impact changes in the last 7 days/);
   // The other company is untouched.
@@ -2528,7 +2528,8 @@ singlePerson('SINGLE-PERSON MODE: one member of staff, alone, carries out every 
   const sent = notices();
   const queued = (await h.stores.mail.list()).filter((row) => row.template === 'ops.oversight');
   assert.equal(queued.length, EXPECTED.length);
-  assert.ok(queued.every((row) => row.class === 'security'));
+  // (A class of their own: counted by themselves, against nobody else's allowance.)
+  assert.ok(queued.every((row) => row.class === 'oversight'));
   // FOURTEEN IN THE HOUR, all sent at once: an oversight notice is never held back by an allowance (security mail to one
   // address is otherwise 12 an hour), so doing a dozen things first does not delay the notice of the thirteenth.
   assert.equal(sent.length, EXPECTED.length);
@@ -2539,7 +2540,7 @@ singlePerson('SINGLE-PERSON MODE: one member of staff, alone, carries out every 
     assert.doesNotMatch(`${message.text}${message.html}`, /https?:|<a |code=|[A-Z2-7]{5}-[A-Z2-7]{5}-/);
   }
   assert.match(sent[1]?.text ?? '', /What: NO CLIENT ADMIN WAS TOLD: the company has no other active client admin\. Create client user Chidi Eze/);
-  assert.match(sent[8]?.text ?? '', /What: Change the FX margin for company “Tideway Ltd” \([\w-]+\) TO default 0\.75%; forwards as spot \(was default 0\.50%; forwards as spot, the server default\)\./);
+  assert.match(sent[8]?.text ?? '', /What: FX margin of company “Tideway Ltd” \([\w-]+\)\. CHANGED: The default margin TO 0\.75% \(was 0\.50%\)\. HIGHEST margin after the change: 0\.75%\. IN FULL: Change the FX margin for company “Tideway Ltd” \([\w-]+\) TO default 0\.75%; forwards as spot \(was default 0\.50%; forwards as spot, the server default\)\./);
   // ORDINARY MAIL VOLUME CANNOT HOLD ONE BACK: the same address has had far more ordinary notifications than it is sent in an hour.
   for (let n = 0; n < 6; n += 1) await h.mail.enqueue({ to: DIRECTOR, template: 'notification.digest', data: {}, key: `flood:${n}`, category: 'payments' } as never);
   h.clock.advance(61 * 60_000);
@@ -2685,12 +2686,20 @@ singlePerson('oversight cannot be delayed, pushed off the list or cut short unse
       await again();
     }
   }
-  // ...and one more real one after them: its notice is NOT deferred behind the 131 before it. All 132 were sent, none waits.
+  // ...and one more real one after them, of a kind not seen in the flood: its notice is NOT held behind the 131 before
+  // it. It went out by itself, at once. (Twenty of the flood went one by one; the rest of it comes in digests.)
   assert.equal((await admin.act('/ops/companies/co_castlebrook/deactivate')).status, 303);
   await h.mail.pump();
-  const rows = (await h.stores.mail.list()).filter((row) => row.template === 'ops.oversight');
-  assert.deepEqual([rows.length, rows.filter((row) => row.status === 'sent').length, rows.filter((row) => row.deferred).length], [132, 132, 0]);
+  const rows = async () => (await h.stores.mail.list()).filter((row) => row.template === 'ops.oversight');
+  assert.equal((await rows()).length, 132);
   assert.match(h.outbox.sent.filter((message) => message.to === DIRECTOR).at(-1)?.text ?? '', /What: Deactivate company “Castlebrook Imports Ltd”/);
+  assert.equal((await rows()).filter((row) => row.status === 'sent').length, 21);
+  // A few minutes on, every one of the 132 has been named in an email to the oversight address: none was dropped.
+  h.clock.advance(5 * 60_000 + 1000);
+  await h.mail.pump();
+  await again();
+  assert.deepEqual([(await rows()).filter((row) => row.status === 'queued').length, (await rows()).filter((row) => row.status === 'failed').length], [0, 0]);
+  assert.equal(h.outbox.sent.filter((message) => message.to === DIRECTOR).flatMap((message) => message.text.split('\n').filter((line) => line.startsWith('What: '))).length, 132);
   // THE WEEK'S LIST: the card shows the latest 20 and SAYS there are more; the page has every one of the 132, 100 to a page.
   const card = (await admin.browser.get('/ops/users')).body;
   assert.match(card, /<strong>These are the latest 20\. There are more this week:<\/strong> <a href="\/ops\/high-impact">see every high-impact change of the last 7 days<\/a>/);
@@ -2702,7 +2711,7 @@ singlePerson('oversight cannot be delayed, pushed off the list or cut short unse
   assert.doesNotMatch(second, /Older<\/a>/);
   // The first action of all, 131 actions ago, is still there (it used to drop off after 100).
   assert.doesNotMatch(first, /Change the FX margin/);
-  assert.match(second, /<td>company\.margin<\/td><td>Change the FX margin for company “Northfield Trading Ltd” \(co_northfield\) TO default 2\.50%; forwards as spot \(was default 0\.50%; forwards as spot, the server default\)/);
+  assert.match(second, /<td>company\.margin<\/td><td>FX margin of company “Northfield Trading Ltd” \(co_northfield\)\. CHANGED: The default margin TO 2\.50% \(was 0\.50%\)\. HIGHEST margin after the change: 2\.50%\. [^<]* IN FULL: Change the FX margin for company “Northfield Trading Ltd” \(co_northfield\) TO default 2\.50%; forwards as spot \(was default 0\.50%; forwards as spot, the server default\)/);
   assert.equal((await admin.browser.get('/ops/high-impact?page=3')).status, 200);
   // A week later none of them is listed (they stay in the audit log).
   h.clock.advance(7 * 24 * 60 * 60_000 + 1000);
@@ -2717,7 +2726,11 @@ singlePerson('oversight cannot be delayed, pushed off the list or cut short unse
   assert.equal((await admin.browser.submit('/ops/companies/co_castlebrook/margin')).status, 303);
   await h.mail.pump();
   const long = h.outbox.sent.filter((message) => message.to === DIRECTOR).at(-1)?.text ?? '';
-  assert.match(long, /What: Change the FX margin for company “Castlebrook Imports Ltd” \(co_castlebrook\) TO default 0\.60%; forwards as spot; EURPLN both 0\.4\d%/);
+  // FIRST, and never cut: every value that changed (all fifty overrides and the default), then the highest. Then the full description, which IS cut, and says so.
+  assert.match(long, /What: FX margin of company “Castlebrook Imports Ltd” \(co_castlebrook\)\. CHANGED: The default margin TO 0\.60% \(was 0\.50%\); The margin for EURPLN \(both\) TO 0\.4\d% \(was 0\.50%, not set by itself\);/);
+  // (Each pair is named in its ONE market orientation, whichever way it was typed.)
+  for (const pair of pairs) assert.ok([pair.slice(0, 6), `${pair.slice(3, 6)}${pair.slice(0, 3)}`].some((name) => long.split(' IN FULL: ')[0]?.includes(`The margin for ${name} (both) TO `)), `${pair} is named before anything is cut`);
+  assert.match(long, / HIGHEST margin after the change: 0\.60%\. IN FULL: Change the FX margin for company “Castlebrook Imports Ltd” \(co_castlebrook\) TO default 0\.60%; forwards as spot; EURPLN both 0\.4\d%/);
   assert.match(long, / \[CUT SHORT HERE: \d+ more characters\. The whole of it is in the audit log, entry ops\[\.\]margin\[\.\]changed\]/);
   const entry = (await audit('ops.oversight'))[0];
   assert.match(entry?.detail.what ?? '', /\[CUT SHORT HERE: \d+ more characters\. The whole of it is in the audit log, entry ops\.margin\.changed\]$/);
@@ -3172,11 +3185,36 @@ singlePerson('review 2: a flood of high-impact changes cannot starve anybody els
   const digests = director().filter((message) => /more high-impact changes were made/.test(message.subject));
   assert.equal(digests.length, 2);
   assert.match(digests[1]?.subject ?? '', /^Global Connect ops: 34 more high-impact changes were made$/);
-  const named = [...director().map((message) => message.text).join('\n').matchAll(/What: Change the FX margin for company [^\n]* TO default (0\.\d\d)%/g)].map((match) => match[1]);
+  const named = [...director().map((message) => message.text).join('\n').matchAll(/What: FX margin of company [^\n]*? CHANGED: The default margin TO (0\.\d\d)%/g)].map((match) => match[1]);
   assert.deepEqual(named.sort(), Array.from({ length: 55 }, (_, n) => `0.${String(10 + n).padStart(2, '0')}`).sort(), 'every one of the 55 changes is named in an email to the oversight address');
   assert.equal(director().length, 20 + 2 + 1, 'and the address got 23 emails, not 56');
   for (const digest of digests) assert.doesNotMatch(digest.text, /https?:\/\//);
   // Every one is on record and in the week's list as before.
   assert.equal((await audit('ops.oversight')).length, 56);
   assert.equal((await h.mail.summary()).deferred, 0);
+});
+
+singlePerson('review 3: however a margin change is written, the value that matters cannot be cut out of the oversight notice: 48 harmless overrides typed first and then “GBPUSD sell 19.99” still puts the 19.99% in the notice, the week’s list and the record, before anything is cut', async () => {
+  h = await harness({ fourEyes: false, opsOversightEmails: ['director@oversight.example'] });
+  const admin = await staff();
+  const currencies = ['EUR', 'USD', 'AUD', 'NZD', 'CAD', 'CHF', 'JPY', 'SEK', 'NOK', 'DKK', 'PLN', 'CZK', 'HUF', 'ZAR', 'SGD', 'HKD', 'MXN', 'TRY', 'AED', 'INR'];
+  const filler: string[] = [];
+  for (const a of currencies) for (const b of currencies) if (a < b && filler.length < 48) filler.push(`${a}${b} both 0.50`);
+  const form = { defaultPercent: '0.50', forwardPercent: '', overrides: [...filler, 'GBPUSD sell 19.99'].join('\n'), tiers: '', tierCurrency: 'GBP', allowHigh: 'yes' };
+  assert.equal((await admin.act('/ops/companies/co_northfield/margin', form)).status, 303);
+  const what = oversightSaid().at(-1) ?? '';
+  // The ONE value that changed (the 48 others are overrides at the default they replace: set, but the same margin).
+  assert.match(what, /^What: FX margin of company “Northfield Trading Ltd” \(co_northfield\)\. CHANGED: [^]*The margin for GBPUSD \(sell\) TO 19\.99% \(was 0\.50%, not set by itself\)[^]*\. HIGHEST margin after the change: 19\.99%\. The margin for GBPUSD \(sell\) is 19\.99%, which is one percent or more \(now 19\.99%, was 0\.50%\)[^]*The margin for GBPUSD \(sell\) changes to 40 times what it was: now 19\.99%, was 0\.50%\. IN FULL: Change the FX margin/);
+  assert.ok(what.indexOf('19.99%') < what.indexOf(' IN FULL: '));
+  assert.match(what, /\[CUT SHORT HERE: \d+ more characters\./, 'the full description is long and is cut; the changed value came before it');
+  assert.match((await admin.browser.get('/ops/high-impact')).body, /The margin for GBPUSD \(sell\) TO 19\.99%/);
+  assert.match((await audit('ops.oversight'))[0]?.detail.what ?? '', /The margin for GBPUSD \(sell\) TO 19\.99% [^]*HIGHEST margin after the change: 19\.99%/);
+  // TIER AMOUNTS (review 10): a dot is the decimal point. "50.000" is refused with what was probably meant; so are more decimals than the currency has.
+  const tier = async (tiers: string, tierCurrency = 'GBP') => (await admin.browser.post('/ops/companies/co_castlebrook/margin', { defaultPercent: '0,50', forwardPercent: '', overrides: '', tiers, tierCurrency })).body;
+  assert.match(await tier('50.000 0,05'), /The tier amount “50\.000” has three digits after the dot\. A dot is the decimal point here, so this would be a tier from 50\. If you mean 50000, write 50000 \(no separators\)\./);
+  assert.match(await tier('50,000 0.05'), /the amount is written without separators\. If you mean 50000, write 50000\./);
+  assert.match(await tier('50000.5 0.05', 'JPY'), /The tier amount “50000\.5” has more decimal places than JPY has \(0\)\./);
+  assert.match(await tier('1000.1234 0.05'), /has more decimal places than GBP has \(2\)/);
+  assert.match(await tier('50000.50 0.05'), /name="_confirm"/, 'an amount with the currency’s own decimals is accepted');
+  assert.match(await tier('50000 0.05'), /name="_confirm"/);
 });

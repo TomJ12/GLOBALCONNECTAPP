@@ -248,7 +248,8 @@ export const TEMPLATES = {
     lines: [
       'A high-impact change was made in the Global Connect ops console.',
       '',
-      `What: ${typed(data.what, 1400)}`,
+      // (Long enough for every changed value of the largest margin configuration; the console decides what is cut, and says so.)
+      `What: ${typed(data.what, 14_000)}`,
       `By: ${typed(data.by, 254)}${data.approvedBy ? `, approved by ${typed(data.approvedBy, 254)}` : data.mode === 'single' ? ' (alone: the console is in single-person mode)' : ''}`,
       `When: ${utc(data.at)}.`,
       '',
