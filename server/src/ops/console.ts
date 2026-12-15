@@ -55,7 +55,7 @@ import { approvalsRequiredOf, StoreConflict, type ApprovalRecord, type Approvals
 import { isActiveStaff, opsParty, type OpsAuthService, type OpsContext } from './auth';
 import { h, Html, layout, qrSvg, when } from './html';
 import { currencyDecimals } from '@/lib/money';
-import { checkMarginConfig, DEFAULT_TIER_CURRENCY, describeMargin, MARGIN_USUAL_MAX_BPS, MarginError, marginPercent, parseMarginPercent, workedExample, type MarginConfig, type MarginOverride } from '../rates/margin';
+import { checkMarginConfig, DEFAULT_TIER_CURRENCY, describeMargin, MARGIN_USUAL_MAX_BPS, marginCautions, MarginError, marginPercent, parseMarginPercent, workedExample, type MarginConfig, type MarginOverride } from '../rates/margin';
 import { DELIVERY_WORDS, mailedDetail } from '../mail/queue';
 import { marginConfigOf, type ClientRates } from '../rates/service';
 import type { Notifier } from '../notify/notifier';
@@ -480,29 +480,63 @@ export async function registerOps(app: FastifyInstance, deps: OpsDeps): Promise<
        * Nothing in the console can turn it off or change where it goes. It never fails the action it reports.
        */
       const isHighImpact = (def: ActionDef, params: Record<string, string>): boolean => def.oversight === true || flagOf(def.password, params);
+      const OVERSIGHT_TEXT = 900;
+      /** Where the full record of an action is, by name: said whenever an oversight text had to be cut short. */
+      const auditNameOf = (def: ActionDef): string => (def.name === 'company.margin' ? 'ops.margin.changed' : `ops.${def.name}`);
       const oversee = async (def: ActionDef, params: Record<string, string>, summary: string, by: OpsUserRecord, approver: OpsUserRecord | null, target: AuditParty | null, source: string): Promise<void> => {
         if (!isHighImpact(def, params)) return;
         const at = now();
-        const what = plainText(summary, 600);
+        // NEVER CUT SHORT SILENTLY: a text that does not fit says so, and names the audit entry that has all of it.
+        const whole = plainText(summary, 20_000);
+        const what = whole.length <= OVERSIGHT_TEXT ? whole : `${whole.slice(0, OVERSIGHT_TEXT)} [CUT SHORT HERE: ${whole.length - OVERSIGHT_TEXT} more characters. The whole of it is in the audit log, entry ${auditNameOf(def)}]`;
         const to = config.opsOversightEmails;
+        // ON RECORD FIRST, then the email: whatever becomes of the mail, the audit entry (and with it the week's list) exists.
         try {
-          const id = randomToken().slice(0, 16);
-          for (const address of to) {
-            await mail.enqueue(mailOf({ to: address, template: 'ops.oversight', data: { what, by: by.email, approvedBy: approver?.email ?? null, at, mode: config.fourEyes ? 'two-person' : 'single' }, key: `oversight:${id}:${address}`, category: 'security' }));
-          }
           await append(opsParty(by), 'ops.oversight', 'success', target, source, { action: def.name, what, ...(approver ? { approvedBy: approver.email } : {}), notice: to.length > 0 ? `queued for ${to.length} oversight address${to.length === 1 ? '' : 'es'}` : 'no oversight address is configured' });
         } catch (error) {
-          app.log.error({ message: error instanceof Error ? error.message : 'unknown error', action: def.name }, 'an oversight notice could not be recorded');
+          app.log.error({ message: error instanceof Error ? error.message : 'unknown error', action: def.name }, 'an oversight entry could not be written to the audit log');
+        }
+        const id = randomToken().slice(0, 16);
+        for (const address of to) {
+          try {
+            const delivery = await mail.enqueue(mailOf({ to: address, template: 'ops.oversight', data: { what, by: by.email, approvedBy: approver?.email ?? null, at, mode: config.fourEyes ? 'two-person' : 'single' }, key: `oversight:${id}:${address}`, category: 'security' }));
+            if (delivery.state === 'failed') throw new Error('the notice could not be written out');
+          } catch (error) {
+            // Not swallowed quietly: on record, by name, so that a notice that was never queued can be found.
+            app.log.error({ message: error instanceof Error ? error.message : 'unknown error', action: def.name }, 'an oversight notice could not be queued');
+            await append(opsParty(by), 'ops.notice_to_oversight_failed', 'failure', target, source, { action: def.name }).catch(() => undefined);
+          }
         }
       };
-      /** The last week's high-impact actions, for every member of staff: on the console's first page and on Approvals. */
+      const WEEK_MS = 7 * 24 * 60 * 60_000;
+      const OVERSIGHT_SHOWN = 20;
+      /** The last week's high-impact actions, for every member of staff: the latest on the console's first page and on Approvals, ALL of them on their own page. */
       const recentHighImpact = async (): Promise<Html | string> => {
-        const entries = await stores.audit.query({ action: 'ops.oversight', from: now() - 7 * 24 * 60 * 60_000, limit: 100 });
+        const entries = await stores.audit.query({ action: 'ops.oversight', from: now() - WEEK_MS, limit: OVERSIGHT_SHOWN + 1 });
         if (entries.length === 0) return '';
-        return h`<div class="card"><h2>High-impact changes in the last 7 days</h2><p class="muted">${config.fourEyes ? 'Each of these was carried out with a second member of staff.' : 'In single-person mode each of these was carried out by one member of staff alone.'} ${config.opsOversightEmails.length > 0 ? 'A notice of each was also sent to the oversight address.' : 'No oversight address is configured, so this list and the audit log are the only record.'}</p><table><tr><th>When</th><th>By</th><th>What</th></tr>${entries.map(
+        return h`<div class="card"><h2>High-impact changes in the last 7 days</h2><p class="muted">${config.fourEyes ? 'Each of these was carried out with a second member of staff.' : 'In single-person mode each of these was carried out by one member of staff alone.'} ${config.opsOversightEmails.length > 0 ? 'A notice of each was also sent to the oversight address.' : 'No oversight address is configured, so this list and the audit log are the only record.'}</p><table><tr><th>When</th><th>By</th><th>What</th></tr>${entries.slice(0, OVERSIGHT_SHOWN).map(
           (entry) => h`<tr><td>${when(entry.at)}</td><td>${entry.actor.label}${entry.detail.approvedBy ? `, approved by ${entry.detail.approvedBy}` : ''}</td><td>${entry.detail.what ?? ''}</td></tr>`,
-        )}</table></div>`;
+        )}</table>${entries.length > OVERSIGHT_SHOWN ? h`<p><strong>These are the latest ${String(OVERSIGHT_SHOWN)}. There are more this week:</strong> <a href="/ops/high-impact">see every high-impact change of the last 7 days</a>.</p>` : h`<p class="muted"><a href="/ops/high-impact">Open as a page</a></p>`}</div>`;
       };
+      // THE WHOLE WEEK, in pages: nothing drops off the end, however many there were.
+      const OVERSIGHT_PAGE = 100;
+      page('/high-impact', {}, async (ctx, request, reply) => {
+        const wanted = Number(queryOf(request, 'page') || '1');
+        const number = Number.isInteger(wanted) && wanted >= 1 && wanted <= 10_000 ? wanted : 1;
+        const entries = await stores.audit.query({ action: 'ops.oversight', from: now() - WEEK_MS, limit: number * OVERSIGHT_PAGE + 1 });
+        const shown = entries.slice((number - 1) * OVERSIGHT_PAGE, number * OVERSIGHT_PAGE);
+        const more = entries.length > number * OVERSIGHT_PAGE;
+        return send(
+          reply,
+          200,
+          layout(
+            chromeOf(ctx, 'High-impact changes in the last 7 days'),
+            h`<div class="card"><p class="muted">Every high-impact action of the last 7 days, newest first, ${String(OVERSIGHT_PAGE)} to a page. Page ${String(number)}${more ? '' : ' (the last)'}. Older ones are in the audit log (ops.oversight).</p><table><tr><th>When</th><th>By</th><th>Action</th><th>What</th></tr>${shown.map(
+              (entry) => h`<tr><td>${when(entry.at)}</td><td>${entry.actor.label}${entry.detail.approvedBy ? `, approved by ${entry.detail.approvedBy}` : ''}</td><td>${entry.detail.action ?? ''}</td><td>${entry.detail.what ?? ''}</td></tr>`,
+            )}</table>${shown.length === 0 ? h`<p class="muted">Nothing on this page.</p>` : ''}<p>${number > 1 ? h`<a href="/ops/high-impact?page=${String(number - 1)}">Newer</a> ` : ''}${more ? h`<a href="/ops/high-impact?page=${String(number + 1)}">Older</a>` : ''}</p></div>`,
+          ),
+        );
+      });
 
       /** Registers a console action: done at once, or turned into a request for a second staff member. */
       const action = (url: string, def: ActionDef) => {
@@ -826,6 +860,28 @@ export async function registerOps(app: FastifyInstance, deps: OpsDeps): Promise<
         return total;
       };
       /** Emails a new activation link to the address on file. The link itself never reaches the console. */
+      /**
+       * THE COMPANY'S OWN ADMINISTRATORS ARE TOLD when Global Connect staff give somebody access to their company
+       * (a new person, a person attached, an activation link sent): by email and in the app, a security notice
+       * with the person's name and role and the company's name. The people at the client who would know that
+       * the person does not belong there hear of it from the server, not from the member of staff who did it.
+       */
+      const tellCompanyAdmins = async (kind: 'company_access_given' | 'company_activation_sent', person: UserRecord, companyIds: string[], source: string): Promise<number> => {
+        let told = 0;
+        for (const companyId of companyIds) {
+          const company = await stores.directory.getCompany(companyId);
+          if (!company) continue;
+          const members = await stores.directory.listMembers(companyId);
+          const role = members.find((member) => member.userId === person.id)?.role ?? 'member';
+          const about = `${person.name} (${role}) in ${company.name}`;
+          for (const admin of members.filter((member) => member.role === 'admin' && member.active && member.userId !== person.id)) {
+            await notices.send({ id: admin.userId, email: admin.email, name: admin.name }, 'client', kind, { about }, { key: `security:client:${admin.userId}:${kind}:${companyId}:${person.id}:${now()}` });
+            told += 1;
+          }
+        }
+        await append({ type: 'system', id: null, label: 'ops console' }, 'system.client.company_admins_told', 'success', clientParty(person), source, { kind, companies: companyIds.join(' '), admins: String(told) });
+        return told;
+      };
       const mailClientLink = async (user: UserRecord): Promise<Record<string, string>> => {
         const invite = await auth.createInvite(user.email);
         const delivery = await mail.enqueue(activationMail(invite, user.email, user.name, 'client'));
@@ -900,7 +956,9 @@ export async function registerOps(app: FastifyInstance, deps: OpsDeps): Promise<
           // close it themselves, as they could now do the action directly; and so may any ops admin when it is one
           // of the kinds that only ops admins decide. Nobody else's request is carried out by an ops user.
           const adminKind = def !== undefined && (def.admin === true || needsAdminApproval(def, item.params));
-          if (item.requestedBy.id !== user.id && !(adminKind && user.role === 'ops_admin')) throw new OpsError('In single-person mode a request is carried out or closed by the member of staff who made it (or, for the kinds only ops admins decide, by an ops admin).', 403, 'not_requester');
+          // CLOSING one (not carrying it out) is open to any ops admin, whatever its kind and whoever made it:
+          // nothing may be left that nobody can finish or close.
+          if (item.requestedBy.id !== user.id && !(user.role === 'ops_admin' && (adminKind || !carryingOut))) throw new OpsError('In single-person mode a request is carried out or closed by the member of staff who made it (or, for the kinds only ops admins decide, by an ops admin).', 403, 'not_requester');
         }
         if (!carryingOut) return null;
         const requester = await stores.ops.users.get(item.requestedBy.id);
@@ -961,7 +1019,7 @@ export async function registerOps(app: FastifyInstance, deps: OpsDeps): Promise<
         const resetsCard =
           resets.length > 0
             ? h`<div class="card"><h2>Authenticator resets waiting out their delay</h2><p class="muted">Approved, and nothing has changed yet. Each takes effect at the time shown unless the client signs in with their current credentials first, or an ops admin cancels it.</p><table><tr><th>Client</th><th>Requested by</th><th>Approved by</th><th>Takes effect</th><th></th></tr>${resets.map(
-                (item) => h`<tr><td><a href="/ops/users/${item.userId}">${people.get(item.userId)?.name ?? item.userId}</a></td><td>${item.requestedBy}</td><td>${item.approvedBy}</td><td>${item.warning === 'sent' ? when(item.dueAt) : h`<strong>not yet: the warning has not been delivered (${item.warning})</strong>`}</td><td>${ctx.user.role === 'ops_admin' ? form(ctx, `/ops/authenticator-resets/${item.id}/cancel`, h``, 'Cancel reset') : h`<span class="muted">an ops admin can cancel</span>`}</td></tr>`,
+                (item) => h`<tr><td><a href="/ops/users/${item.userId}">${people.get(item.userId)?.name ?? item.userId}</a></td><td>${item.requestedBy}</td><td>${item.approvedBy}</td><td>${item.warning === 'sent' ? when(item.dueAt) : h`<strong>not yet: the warning has not been delivered (${item.warning})</strong>`}</td><td>${ctx.user.role === 'ops_admin' || item.requestedBy === ctx.user.email || item.approvedBy === ctx.user.email ? form(ctx, `/ops/authenticator-resets/${item.id}/cancel`, h``, 'Cancel reset') : h`<span class="muted">an ops admin, or whoever scheduled it, can cancel</span>`}</td></tr>`,
               )}</table></div>`
             : '';
         return send(
@@ -1048,7 +1106,8 @@ export async function registerOps(app: FastifyInstance, deps: OpsDeps): Promise<
         if (!def || item.status !== 'applying' || !item.decidedBy) throw new OpsError('This request is not waiting to be finished.', 409, 'not_pending');
         // Exactly the checks of approving it, and then: whoever approved it, or an ops admin.
         const requester = (await assertMayDecide(item, def, ctx.user, true)) as OpsUserRecord;
-        if (item.decidedBy.id !== ctx.user.id && ctx.user.role !== 'ops_admin') throw new OpsError('Only the staff member who approved this request, or an ops admin, can finish it.', 403, 'forbidden');
+        // (Single-person mode: also the member of staff who made it, who could now do the action itself.)
+        if (item.decidedBy.id !== ctx.user.id && ctx.user.role !== 'ops_admin' && !(!config.fourEyes && item.requestedBy.id === ctx.user.id)) throw new OpsError('Only the staff member who approved this request, or an ops admin, can finish it.', 403, 'forbidden');
         // The approval that started it may still be running: that is not an interruption, and it is not done twice.
         if (carrying.has(item.id)) throw new OpsError('This request is being carried out right now. Wait for it to finish.', 409, 'in_progress');
         if (staleApplying(item)) throw new OpsError('This request was approved too long ago to be finished without looking again. Close it, check what was done, and make a new request for whatever is missing.', 409, 'stale');
@@ -1068,7 +1127,7 @@ export async function registerOps(app: FastifyInstance, deps: OpsDeps): Promise<
         if (item.target) aim(item.target);
         if (item.status !== 'applying') throw new OpsError('This request is not waiting to be finished.', 409, 'not_pending');
         await assertMayDecide(item, actions.get(item.action), ctx.user, false);
-        if (item.decidedBy?.id !== ctx.user.id && ctx.user.role !== 'ops_admin') throw new OpsError('Only the staff member who approved this request, or an ops admin, can close it.', 403, 'forbidden');
+        if (item.decidedBy?.id !== ctx.user.id && ctx.user.role !== 'ops_admin' && !(!config.fourEyes && item.requestedBy.id === ctx.user.id)) throw new OpsError('Only the staff member who approved this request, or an ops admin, can close it.', 403, 'forbidden');
         if (carrying.has(item.id)) throw new OpsError('This request is being carried out right now. Wait for it to finish.', 409, 'in_progress');
         await confirm({
           title: `Close without finishing: ${item.summary}`,
@@ -1257,6 +1316,8 @@ export async function registerOps(app: FastifyInstance, deps: OpsDeps): Promise<
       });
       action('/companies/:id', {
         name: 'company.edit',
+        // A rename (and a re-point) is reported to the oversight address.
+        oversight: true,
         // A rename needs a second person too: a misleading name misleads every later approver.
         fourEyes: true,
         // The mapping decides whose money a company's users see: that part needs two ops admins.
@@ -1379,7 +1440,7 @@ export async function registerOps(app: FastifyInstance, deps: OpsDeps): Promise<
 <label>Overrides for a currency pair and direction, one per line: pair, then sell, buy or both (what the client does with the pair’s FIRST currency), then the percentage. Example: GBPUSD sell 0.40 <textarea name="overrides" rows="3" maxlength="2000">${current.overrides.map((item) => `${item.pair} ${item.direction} ${typedPercent(item.bps)}`).join('\n')}</textarea></label>
 <label>Tiers by amount, one per line: from this amount, then the percentage. Larger amounts, smaller margin. Example: 50000 0.35 <textarea name="tiers" rows="3" maxlength="1000">${current.tiers.map((item) => `${item.fromAmount} ${typedPercent(item.bps)}`).join('\n')}</textarea></label>
 <label>The ONE currency tier amounts are in, for every pair (a trade’s size is converted to it at the provider’s rate before a tier is chosen) <input name="tierCurrency" required maxlength="3" value="${current.tierCurrency}"></label>
-<label><input type="checkbox" name="allowHigh" value="yes"> Allow a margin above ${marginPercent(MARGIN_USUAL_MAX_BPS)} in this change</label>`;
+<label><input type="checkbox" name="allowHigh" value="yes"> Allow a margin of ${marginPercent(MARGIN_USUAL_MAX_BPS)} or more in this change</label>`;
       const marginOfForm = (input: Form): { config: MarginConfig; allowHigh: boolean } => {
         const bps = (value: string, what: string): number => {
           try {
@@ -1453,12 +1514,12 @@ export async function registerOps(app: FastifyInstance, deps: OpsDeps): Promise<
           }
           const warnings = [config.fourEyes ? 'Every conversion this company’s people book from the moment this is approved is priced with the new margin.' : 'Every conversion this company’s people book from the moment you confirm is priced with the new margin. Nobody else approves this: it is recorded in your name and shown to the other staff.', `A quote one of them is holding from before the change cannot be booked: they are told it has expired and get a new one at the new margin.`];
           const highest = Math.max(wanted.defaultBps, wanted.forwardBps ?? 0, ...wanted.overrides.map((item) => item.bps), ...wanted.tiers.map((item) => item.bps));
-          if (highest > MARGIN_USUAL_MAX_BPS) warnings.push(`This sets a margin of ${marginPercent(highest)}, above the usual limit of ${marginPercent(MARGIN_USUAL_MAX_BPS)}. It was asked for explicitly.`);
-          if (wanted.defaultBps === 0) warnings.push('The default margin becomes ZERO: Global Connect earns nothing on this company’s conversions unless an override or tier applies.');
+          if (highest >= MARGIN_USUAL_MAX_BPS) warnings.push(`This sets a margin of ${marginPercent(highest)}, at or above the usual limit of ${marginPercent(MARGIN_USUAL_MAX_BPS)}. It was asked for explicitly.`);
+          warnings.push(...marginCautions(current, wanted));
           if (rates.appliedBy(company) === 'provider') warnings.push('For this company’s provider the margin is applied BY THE PROVIDER (MARGIN_APPLIED_BY_… = provider). This configuration is stored but is NOT used to price anything while that is so.');
           return {
             params: { id: company.id, config: JSON.stringify(wanted), from: JSON.stringify(current), allowHigh: allowHigh ? 'yes' : 'no' },
-            summary: `Change the FX margin for company ${describe(company)} FROM ${describeMargin(current)}${record ? '' : ' (the server default)'} TO ${describeMargin(wanted)}. Worked example at the provider’s rate ${config.fourEyes ? 'when this was requested' : 'now'}: ${examples.join('; ')}.`,
+            summary: `Change the FX margin for company ${describe(company)} TO ${describeMargin(wanted)} (was ${describeMargin(current)}${record ? '' : ', the server default'}). Worked example at the provider’s rate ${config.fourEyes ? 'when this was requested' : 'now'}: ${examples.join('; ')}.`,
             warnings,
           };
         },
@@ -1564,6 +1625,8 @@ ${mismatched.length > 0 ? h`<div class="card"><h2>Booked WITHOUT the client’s 
         action(`/companies/:id/${verb}`, {
           name: `company.${verb}`,
           danger: deactivate,
+          // Both directions are reported: taking a whole company's access away, and giving it back.
+          oversight: true,
           // Taking access away is immediate. Giving it back needs a second person.
           fourEyes: !deactivate,
           async prepare({ params, aim }) {
@@ -1644,6 +1707,10 @@ ${mismatched.length > 0 ? h`<div class="card"><h2>Booked WITHOUT the client’s 
         name: 'client.create',
         fourEyes: true,
         oversight: true,
+        // GIVING A PERSON A WAY IN to a client's company: whoever carries it out types their own password again. So do
+        // attaching a person to a company and sending an activation link (below). An unattended or stolen staff
+        // session cannot make itself a client login with a few clicks.
+        password: true,
         async prepare({ form: input }) {
           const { name, email, memberships } = await newClientOf(input);
           const params: Record<string, string> = { name, email };
@@ -1656,7 +1723,7 @@ ${mismatched.length > 0 ? h`<div class="card"><h2>Booked WITHOUT the client’s 
           warnings.push(`No email is sent yet. The account cannot be used until an activation link is emailed to ${maskEmail(email)} from the person’s page (a separate request).`);
           return { params, summary: `Create client user ${name} <${email}> in ${[...memberships.values()].map(({ company, role }) => `${describe(company)} as ${role}`).join(', ')}`, warnings };
         },
-        async apply(params, { requestId }) {
+        async apply(params, { requestId, source }) {
           // Named after the request that creates it: carrying the same request out twice makes one person.
           const id = requestId ? `usr_${sha256(`client:${requestId}`).slice(0, 12)}` : `usr_${randomToken().slice(0, 12)}`;
           const made = await stores.directory.getUser(id);
@@ -1671,6 +1738,7 @@ ${mismatched.length > 0 ? h`<div class="card"><h2>Booked WITHOUT the client’s 
           const user: UserRecord = { id, email, name, passwordHash: null, totpSecret: null, lastTotpStep: 0, recoveryCodeHashes: [], activatedAt: null, disabledAt: null, lastSignInAt: null };
           await stores.directory.saveUser(user);
           for (const [companyId, { role }] of memberships) await stores.directory.setMembership({ userId: user.id, companyId, role });
+          await tellCompanyAdmins('company_access_given', user, [...memberships.keys()], source);
           return { target: clientParty(user), detail: { companies: [...memberships].map(([companyId, { role }]) => `${companyId}:${role}`).join(' ') }, redirect: `/ops/users/${user.id}?done=created` };
         },
       });
@@ -1687,7 +1755,7 @@ ${mismatched.length > 0 ? h`<div class="card"><h2>Booked WITHOUT the client’s 
         const free = companies.filter((company) => !company.deactivatedAt && !memberships.some((item) => item.companyId === company.id));
         const pendingReset = (await authenticatorResets.waitingWithWarning()).find((item) => item.userId === user.id);
         const pendingResetCard = pendingReset
-          ? h`<div class="card"><h2>Authenticator reset waiting</h2><p class="warn">Approved by ${pendingReset.approvedBy} on ${when(pendingReset.approvedAt)}. Nothing has changed yet. ${pendingReset.warning === 'sent' ? h`The warning reached the mail server on ${when(pendingReset.warnedAt ?? null)}; it takes effect on ${when(pendingReset.dueAt)}` : h`<strong>The warning to the client has NOT been delivered yet (${DELIVERY_WORDS[pendingReset.warning as keyof typeof DELIVERY_WORDS] ?? pendingReset.warning}).</strong> The delay does not start until it has been, so this will not take effect before then`} unless this person signs in with their current credentials first, or an ops admin cancels it.</p>${ctx.user.role === 'ops_admin' ? form(ctx, `/ops/authenticator-resets/${pendingReset.id}/cancel`, h``, 'Cancel reset') : ''}</div>`
+          ? h`<div class="card"><h2>Authenticator reset waiting</h2><p class="warn">Approved by ${pendingReset.approvedBy} on ${when(pendingReset.approvedAt)}. Nothing has changed yet. ${pendingReset.warning === 'sent' ? h`The warning reached the mail server on ${when(pendingReset.warnedAt ?? null)}; it takes effect on ${when(pendingReset.dueAt)}` : h`<strong>The warning to the client has NOT been delivered yet (${DELIVERY_WORDS[pendingReset.warning as keyof typeof DELIVERY_WORDS] ?? pendingReset.warning}).</strong> The delay does not start until it has been, so this will not take effect before then`} unless this person signs in with their current credentials first, or an ops admin cancels it.</p>${ctx.user.role === 'ops_admin' || pendingReset.requestedBy === ctx.user.email || pendingReset.approvedBy === ctx.user.email ? form(ctx, `/ops/authenticator-resets/${pendingReset.id}/cancel`, h``, 'Cancel reset') : ''}</div>`
           : '';
         // Status only. No credential of the person is read into this page.
         return send(
@@ -1717,6 +1785,7 @@ ${locked && h`<div class="card"><h2>Unlock</h2><p class="muted">Clears the faile
         name: 'client.membership.set',
         fourEyes: true,
         oversight: true,
+        password: true,
         async prepare({ form: input, params, aim }) {
           const user = await clientOf(params.id);
           aim(clientParty(user));
@@ -1730,17 +1799,19 @@ ${locked && h`<div class="card"><h2>Unlock</h2><p class="muted">Clears the faile
             warnings: [await domainCheck(user.email, company, user.id)],
           };
         },
-        async apply(params) {
+        async apply(params, { source }) {
           const user = await clientOf(params.id);
           const company = await companyOf(params.companyId);
           const role = oneOf(params.role ?? '', CLIENT_ROLES, 'role');
           await stores.directory.setMembership({ userId: user.id, companyId: company.id, role });
+          await tellCompanyAdmins('company_access_given', user, [company.id], source);
           return { target: clientParty(user), detail: { company: company.id, role }, redirect: `/ops/users/${user.id}?done=saved` };
         },
       });
       action('/users/:id/memberships/remove', {
         name: 'client.membership.remove',
         danger: true,
+        oversight: true,
         async prepare({ form: input, params, aim }) {
           const user = await clientOf(params.id);
           aim(clientParty(user));
@@ -1765,15 +1836,17 @@ ${locked && h`<div class="card"><h2>Unlock</h2><p class="muted">Clears the faile
         name: 'client.activation_link',
         fourEyes: true,
         oversight: true,
+        password: true,
         mails: true,
         async prepare({ params, aim }) {
           aim(clientParty(await clientOf(params.id)));
           const user = await linkable(params.id);
           return { params: { id: user.id }, summary: `Email an activation link to client ${user.name} <${user.email}>`, warnings: [`An email with a new link, valid for 72 hours, will be sent to ${maskEmail(user.email)}. Any earlier link stops working. The link is never shown to staff.`] };
         },
-        async apply(params) {
+        async apply(params, { source }) {
           const user = await linkable(params.id);
           const mailed = await mailClientLink(user);
+          await tellCompanyAdmins('company_activation_sent', user, (await stores.directory.membershipsOf(user.id)).map((item) => item.companyId), source);
           return { target: clientParty(user), detail: mailed, redirect: `/ops/users/${user.id}?done=mailed_${mailed.email}` };
         },
       });
@@ -1786,9 +1859,11 @@ ${locked && h`<div class="card"><h2>Unlock</h2><p class="muted">Clears the faile
       const delayHours = config.authenticatorResetDelayMs / 3_600_000;
       const delayText = `${String(Math.round(delayHours * 10) / 10)} ${delayHours === 1 ? 'hour' : 'hours'}`;
       // Cancelling is the safe direction, so one ops admin is enough; it is confirmed and audited like any action.
-      post('/authenticator-resets/:id/cancel', { name: 'authenticator_reset.cancel', admin: true }, async ({ ctx, params, source, aim, confirm }) => {
+      post('/authenticator-resets/:id/cancel', { name: 'authenticator_reset.cancel' }, async ({ ctx, params, source, aim, confirm }) => {
         const item = await stores.auth.authenticatorResets.get(params.id ?? '');
         if (!item || item.status !== 'waiting') throw new OpsError('This reset is no longer waiting.', 409, 'not_pending');
+        // Any ops admin; and the member of staff who asked for or carried out this very reset (whoever can start one can stop their own).
+        if (ctx.user.role !== 'ops_admin' && item.requestedBy !== ctx.user.email && item.approvedBy !== ctx.user.email) throw new OpsError('Only an ops admin, or the member of staff who scheduled this reset, can cancel it.', 403, 'forbidden');
         const user = await clientOf(item.userId);
         aim(clientParty(user));
         await confirm({
@@ -1841,8 +1916,8 @@ ${locked && h`<div class="card"><h2>Unlock</h2><p class="muted">Clears the faile
         action(`/users/:id/${path}`, {
           name,
           fourEyes,
-          // Giving access back (re-enabling) is reported to the oversight address; taking it away is not.
-          oversight: fourEyes,
+          // Giving access back (re-enabling) and disabling a person are reported to the oversight address.
+          oversight: fourEyes || name === 'client.disable',
           danger: say.danger,
           async prepare({ params, aim }) {
             const user = await clientOf(params.id);

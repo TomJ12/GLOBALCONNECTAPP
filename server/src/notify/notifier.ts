@@ -66,7 +66,7 @@ export class Notifier {
   private readonly suppressed = new Set<string>();
 
   /** A client's security notice in the app. Not rate-limited, not a choice; its email is sent by notify/security.ts. */
-  security(person: { id: string }, kind: SecurityNotice, data: { at: number; until?: number }, dedupe: string): Promise<NotifyResult> {
+  security(person: { id: string }, kind: SecurityNotice, data: { at: number; until?: number; about?: string }, dedupe: string): Promise<NotifyResult> {
     return this.notify(noteOf({ userId: person.id, companyId: null, category: 'security', kind: 'security_notice', note: { kind, ...data }, dedupe }));
   }
 

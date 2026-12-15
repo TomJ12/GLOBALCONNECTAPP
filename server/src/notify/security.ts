@@ -25,6 +25,8 @@ const WINDOW_MS: Record<SecurityNotice, number> = {
   authenticator_reset_cancelled: 5 * 60_000,
   authenticator_reset_completed: 5 * 60_000,
   session_revoked: 5 * 60_000,
+  company_access_given: 60_000,
+  company_activation_sent: 60_000,
 };
 
 export interface NoticePerson {
@@ -34,7 +36,7 @@ export interface NoticePerson {
 }
 
 /** Shows a client's security notice in the app as well (their notification list). Set by the app once the notifier exists. */
-export type InAppNotice = (person: NoticePerson, kind: SecurityNotice, data: { at: number; until?: number }, key: string) => Promise<unknown>;
+export type InAppNotice = (person: NoticePerson, kind: SecurityNotice, data: { at: number; until?: number; about?: string }, key: string) => Promise<unknown>;
 
 export class SecurityNotices {
   private inApp: InAppNotice | null = null;
@@ -58,23 +60,23 @@ export class SecurityNotices {
    * stands (sent, queued, deferred...), or null if it could not even be queued: a caller for whom the notice
    * MATTERS (the warning before an authenticator reset) must look at it.
    */
-  async send(person: NoticePerson, audience: 'client' | 'staff', kind: SecurityNotice, extra: { until?: number; delayMs?: number; cancelLink?: string } = {}, options: { key?: string } = {}): Promise<Delivery | null> {
+  async send(person: NoticePerson, audience: 'client' | 'staff', kind: SecurityNotice, extra: { until?: number; delayMs?: number; cancelLink?: string; about?: string } = {}, options: { key?: string } = {}): Promise<Delivery | null> {
     const at = this.now();
     const key = this.keyOf(person, audience, kind, at, options.key);
     let delivery: Delivery | null = null;
     try {
-      const { cancelLink, delayMs, until } = extra;
+      const { cancelLink, delayMs, until, about } = extra;
       delivery = await this.mail.enqueue(
         // (The warning before an authenticator reset is the one notice with a link: "this was not me", which only cancels.)
         cancelLink !== undefined && delayMs !== undefined
           ? mailOf({ to: person.email, template: 'security.reset_warning', data: { name: person.name, at, delayMs, cancelLink }, key, category: 'security' })
-          : mailOf({ to: person.email, template: 'security.notice', data: { name: person.name, audience, kind, at, ...(until !== undefined ? { until } : {}), ...(delayMs !== undefined ? { delayMs } : {}) }, key, category: 'security' }),
+          : mailOf({ to: person.email, template: 'security.notice', data: { name: person.name, audience, kind, at, ...(until !== undefined ? { until } : {}), ...(delayMs !== undefined ? { delayMs } : {}), ...(about !== undefined ? { about } : {}) }, key, category: 'security' }),
       );
     } catch (error) {
       this.onError(error instanceof Error ? error.message : 'security notice failed');
     }
     // A client also sees it in the app, whatever happens to the email.
-    if (audience === 'client' && this.inApp) await this.inApp(person, kind, { at, ...(extra.until !== undefined ? { until: extra.until } : {}) }, key).catch((error: unknown) => this.onError(error instanceof Error ? error.message : 'security notice in the app failed'));
+    if (audience === 'client' && this.inApp) await this.inApp(person, kind, { at, ...(extra.until !== undefined ? { until: extra.until } : {}), ...(extra.about !== undefined ? { about: extra.about } : {}) }, key).catch((error: unknown) => this.onError(error instanceof Error ? error.message : 'security notice in the app failed'));
     return delivery;
   }
 }

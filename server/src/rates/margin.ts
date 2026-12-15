@@ -43,7 +43,7 @@ export function rateDecimals(rate: Big.BigSource, significant = RATE_SIGNIFICANT
   if (!value.gt(0)) throw new MarginError('The rate is not a positive number.');
   return Math.min(14, Math.max(0, significant - 1 - value.e));
 }
-/** A margin above this needs an explicit "yes, this high" in the request. 300 bp = 3%. */
+/** A margin AT or above this needs an explicit "yes, this high" in the request (3.00% itself included: the boundary is the limit). 300 bp = 3%. */
 export const MARGIN_USUAL_MAX_BPS = 300;
 /** Never accepted, whatever the request says. 2000 bp = 20%. */
 export const MARGIN_HARD_MAX_BPS = 2000;
@@ -137,7 +137,7 @@ export function checkMarginConfig(config: MarginConfig, allowHigh: boolean): Mar
     if (!isBps(value)) throw new MarginError(`${what} must be a percentage in steps of 0.01%.`);
     if (value < 0) throw new MarginError(`${what} cannot be negative: a negative margin would pay the client to trade.`);
     if (value > MARGIN_HARD_MAX_BPS) throw new MarginError(`${what}: ${marginPercent(value)} is above the maximum of ${marginPercent(MARGIN_HARD_MAX_BPS)}. (Margins are percentages: for half a percent write 0.50.)`);
-    if (value > MARGIN_USUAL_MAX_BPS && !allowHigh) throw new MarginError(`${what}: ${marginPercent(value)} is above the usual limit of ${marginPercent(MARGIN_USUAL_MAX_BPS)}. If that is really meant, tick "allow a margin this high". (Margins are percentages: for half a percent write 0.50.)`);
+    if (value >= MARGIN_USUAL_MAX_BPS && !allowHigh) throw new MarginError(`${what}: ${marginPercent(value)} is at or above the usual limit of ${marginPercent(MARGIN_USUAL_MAX_BPS)}. If that is really meant, tick "allow a margin this high". (Margins are percentages: for half a percent write 0.50.)`);
     return value;
   };
   const defaultBps = bps(config.defaultBps, 'The default margin');
@@ -344,4 +344,36 @@ export function workedExample(before: MarginConfig, after: MarginConfig, provide
   return direction === 'sell'
     ? `${what}selling ${base} ${figure} for ${quote}: the client rate changes from ${old.rate} to ${next.rate}, so they receive ${quote} ${next.buyAmount} instead of ${quote} ${old.buyAmount}`
     : `${what}buying ${base} ${figure} with ${quote}: the client rate changes from ${old.rate} to ${next.rate}, so they pay ${quote} ${next.sellAmount} instead of ${quote} ${old.sellAmount}`;
+}
+
+/** A margin at or above this (1.00%) is pointed out on the confirmation page: somebody used to basis points who types "1", "2" or "3" means something else. */
+export const MARGIN_NOTABLE_BPS = 100;
+/** A change by this factor or more, either way, is pointed out with the old and the new value side by side. */
+export const MARGIN_BIG_CHANGE = 5;
+
+/**
+ * What the person confirming a margin change should look at twice. Each named value (the default, forwards, each
+ * pair override, each tier) is compared with what it was: at or above 1.00%; five times or more what it was, or a
+ * fifth or less; and ZERO, where Global Connect earns nothing on those trades.
+ */
+export function marginCautions(before: MarginConfig, after: MarginConfig): string[] {
+  const named = (config: MarginConfig): Map<string, number> =>
+    new Map<string, number>([
+      ['The default margin', config.defaultBps],
+      ...(config.forwardBps === null ? [] : ([['The margin for forward contracts', config.forwardBps]] as [string, number][])),
+      ...config.overrides.map((item): [string, number] => [`The margin for ${item.pair} (${item.direction})`, item.bps]),
+      ...config.tiers.map((item): [string, number] => [`The margin from ${config.tierCurrency ?? DEFAULT_TIER_CURRENCY} ${item.fromAmount}`, item.bps]),
+    ]);
+  const [old, now] = [named(before), named(after)];
+  const cautions: string[] = [];
+  for (const [what, bps] of now) {
+    // What it is compared with: the same setting before, or (a setting that did not exist) the default it replaces.
+    const was = old.get(what) ?? before.defaultBps;
+    const beside = `now ${marginPercent(bps)}, was ${marginPercent(was)}`;
+    if (bps === 0) cautions.push(`${what} becomes ZERO (${beside}): Global Connect earns nothing on the conversions it applies to.`);
+    else if (bps >= MARGIN_NOTABLE_BPS && bps !== was) cautions.push(`${what} is ${marginPercent(bps)}, which is one percent or more (${beside}). Margins are typed as percentages: 0.50 is half of one percent. Check this is what you mean.`);
+    if (bps !== 0 && was !== 0 && (bps >= was * MARGIN_BIG_CHANGE || bps * MARGIN_BIG_CHANGE <= was)) cautions.push(`${what} changes ${bps > was ? `to ${new Big(bps).div(was).round(1).toString()} times what it was` : `to ${new Big(was).div(bps).round(1).toString()} times LESS than it was`}: ${beside}.`);
+    if (bps !== 0 && was === 0) cautions.push(`${what} was zero and becomes ${marginPercent(bps)}.`);
+  }
+  return cautions;
 }

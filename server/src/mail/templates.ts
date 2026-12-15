@@ -62,7 +62,11 @@ export const SECURITY_NOTICES = {
   authenticator_reset_cancelled: () => ['The reset of the authenticator on your account was cancelled. Nothing was changed: your password, authenticator and recovery codes work as before.'],
   authenticator_reset_completed: () => ['The authenticator on your account has been reset. Your earlier password, authenticator and recovery codes no longer work. A separate email carries a new activation link.'],
   session_revoked: () => ['One of the signed-in sessions of your account was signed out from your security settings.'],
-} satisfies Record<string, (data: { until?: number; delayMs?: number }) => string[]>;
+  // To the people who administer a company at the client, when Global Connect staff give somebody access to it.
+  // `about`: the person's name and role and the company's name (typed text, made plain). Never an address or a link.
+  company_access_given: (data: { about?: string }) => [`Global Connect staff gave a person access to a company you administer: ${typed(data.about, 300)}.`, 'If you do not know this person or did not ask for this, tell Global Connect at once.'],
+  company_activation_sent: (data: { about?: string }) => [`Global Connect staff sent an activation link, by email, to a person in a company you administer: ${typed(data.about, 300)}. Once they have used it they can sign in.`, 'If you do not know this person or did not ask for this, tell Global Connect at once.'],
+} satisfies Record<string, (data: { until?: number; delayMs?: number; about?: string }) => string[]>;
 export type SecurityNotice = keyof typeof SECURITY_NOTICES;
 
 /**
@@ -119,7 +123,7 @@ export const NOTIFICATIONS = {
     lines: [`The payment of ${payment(data)}, created by ${typed(data.createdBy, 120)}, is still waiting for approval. It has not been sent.`, `It expires ${utc(data.expiresAt ?? 0)}. If it is not approved by then it will not be sent and would have to be created again.`],
   }),
   // A security notice, shown in the app as well as emailed. The same words as the email (SECURITY_NOTICES).
-  security_notice: (data: { kind: SecurityNotice; at: number; until?: number }): NoteText => ({ title: 'Security notice about your account', lines: [...SECURITY_NOTICES[data.kind](data), `Time: ${utc(data.at)}.`, NOT_YOU] }),
+  security_notice: (data: { kind: SecurityNotice; at: number; until?: number; about?: string }): NoteText => ({ title: 'Security notice about your account', lines: [...SECURITY_NOTICES[data.kind](data), `Time: ${utc(data.at)}.`, NOT_YOU] }),
   // A conversion the provider booked on terms other than the ones the client was quoted. What to do is a PLACEHOLDER (MAIL_CONTACT).
   conversion_differs: (data: { sellCurrency: string; buyCurrency: string; quotedSell: string; quotedBuy: string; bookedSell: string; bookedBuy: string }): NoteText => ({
     title: 'A conversion was not booked as quoted',
@@ -206,7 +210,7 @@ export const TEMPLATES = {
     ],
   }),
   // A NOTICE: it tells, it never asks. No link, no code, nothing to click.
-  'security.notice': (data: { name: string; audience: 'client' | 'staff'; kind: SecurityNotice; at: number; until?: number; delayMs?: number }): Draft => ({
+  'security.notice': (data: { name: string; audience: 'client' | 'staff'; kind: SecurityNotice; at: number; until?: number; delayMs?: number; about?: string }): Draft => ({
     subject: data.audience === 'staff' ? 'Security notice for your Global Connect staff account' : 'Security notice for your Global Connect account',
     lines: [`Hello ${safe(data.name)},`, '', ...SECURITY_NOTICES[data.kind](data), '', `Time: ${utc(data.at)}.`, NOT_YOU],
   }),
@@ -239,7 +243,7 @@ export const TEMPLATES = {
     lines: [
       'A high-impact change was made in the Global Connect ops console.',
       '',
-      `What: ${typed(data.what, 600)}`,
+      `What: ${typed(data.what, 1400)}`,
       `By: ${typed(data.by, 254)}${data.approvedBy ? `, approved by ${typed(data.approvedBy, 254)}` : data.mode === 'single' ? ' (alone: the console is in single-person mode)' : ''}`,
       `When: ${utc(data.at)}.`,
       '',

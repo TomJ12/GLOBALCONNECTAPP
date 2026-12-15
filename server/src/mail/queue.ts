@@ -266,7 +266,10 @@ export class MailQueue {
       // THE ALLOWANCE of this message's own class. Over it, the message waits; it is not dropped.
       const allowance = this.allowance(kind);
       const recipientKey = `${kind}\n${candidate.to}`;
-      const over = (sent.byRecipient.get(recipientKey) ?? 0) >= allowance.recipient ? 'recipient' : (sent.global.get(kind) ?? 0) >= allowance.global ? 'global' : null;
+      // OVERSIGHT NOTICES ARE NEVER HELD BACK by an allowance: the member of staff whose actions they report must not
+      // be able to delay one by doing a dozen other things first. (They go only to the addresses in the server's settings.)
+      const exempt = candidate.template === 'ops.oversight';
+      const over = exempt ? null : (sent.byRecipient.get(recipientKey) ?? 0) >= allowance.recipient ? 'recipient' : (sent.global.get(kind) ?? 0) >= allowance.global ? 'global' : null;
       if (over && candidate.status === 'queued') {
         if (over === 'recipient' && (kind === 'payments' || kind === 'rates')) {
           // An ordinary notification beyond what one address gets in an hour: folded into ONE digest for that hour.
