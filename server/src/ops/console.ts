@@ -306,11 +306,20 @@ export async function registerOps(app: FastifyInstance, deps: OpsDeps): Promise<
          * for which, and why) has its entry written straight after, as before.
          */
         record<T>(target: AuditParty | null, detail?: Record<string, string> | (() => Record<string, string>)): AuditWith<T>;
+        /**
+         * WHO IS ACTING, CHECKED AGAIN (and, for a request, who asked for it): still active, still in the same role,
+         * still signed in. `record` does this by itself INSIDE the transaction that makes the change, so an action
+         * that calls the provider first (creating or re-pointing a company) is refused if the actor was disabled
+         * during that call. An action whose change is not one store write calls this immediately before it.
+         */
+        recheck(): void;
       }
       interface Applied {
         target: AuditParty | null;
         detail?: Record<string, string>;
         redirect: string;
+        /** Something the oversight notice must say first (for example that no client admin could be told). */
+        note?: string;
       }
       interface PrepareInput {
         actor: OpsUserRecord;
@@ -585,11 +594,12 @@ export async function registerOps(app: FastifyInstance, deps: OpsDeps): Promise<
             password: direct && flagOf(def.password, prepared.params),
           });
           if (direct) {
-            const recorded = recorderOf(def.name, ctx.user, source, { confirmed: 'yes' }, false);
-            const applied = await def.apply(prepared.params, { requester: ctx.user, approver: null, source, record: recorded.record });
+            const recheck = () => stillActing(ctx, 'actor');
+            const recorded = recorderOf(def.name, ctx.user, source, { confirmed: 'yes' }, false, recheck);
+            const applied = await def.apply(prepared.params, { requester: ctx.user, approver: null, source, record: recorded.record, recheck });
             const about = applied.target ?? target;
             if (about) aim(about);
-            await oversee(def, prepared.params, prepared.summary, ctx.user, null, about, source);
+            await oversee(def, prepared.params, applied.note ? `${applied.note} ${prepared.summary}` : prepared.summary, ctx.user, null, about, source);
             return { detail: applied.detail, redirect: applied.redirect, audited: recorded.state.written };
           }
           const request: ApprovalRecord = {
@@ -889,20 +899,34 @@ export async function registerOps(app: FastifyInstance, deps: OpsDeps): Promise<
        * with the person's name and role and the company's name. The people at the client who would know that
        * the person does not belong there hear of it from the server, not from the member of staff who did it.
        */
-      const tellCompanyAdmins = async (kind: 'company_access_given' | 'company_activation_sent', person: UserRecord, companyIds: string[], source: string): Promise<number> => {
+      const NOBODY_APPROVED = 'nobody (single-person mode)';
+      const NOBODY_TOLD = 'NO CLIENT ADMIN WAS TOLD: the company has no other active client admin.';
+      /** To the person themselves: what staff did to their access to a company. `token` makes it once, however often the action is carried out. */
+      const tellPerson = async (person: UserRecord, about: string, token: string): Promise<void> => {
+        await notices.send({ id: person.id, email: person.email, name: person.name }, 'client', 'own_company_access', { about }, { key: `security:client:${person.id}:own_company_access:${token}` });
+      };
+      /**
+       * Tells every OTHER active client admin of each company. They are told the person's name and role, the DOMAIN
+       * of the person's email address (never the address) and, because the name is whatever staff typed, whether
+       * somebody else in the company already has that name. `was`: the role the person had (a removal, a change).
+       * Returns how many were told; none is said plainly, in the audit entry and (by the caller) in the oversight notice.
+       */
+      const tellCompanyAdmins = async (kind: 'company_access_given' | 'company_activation_sent' | 'company_access_removed' | 'company_role_changed' | 'company_person_enabled', person: UserRecord, companyIds: string[], source: string, token: string, was: string | null = null): Promise<number> => {
         let told = 0;
         for (const companyId of companyIds) {
           const company = await stores.directory.getCompany(companyId);
           if (!company) continue;
           const members = await stores.directory.listMembers(companyId);
-          const role = members.find((member) => member.userId === person.id)?.role ?? 'member';
-          const about = `${person.name} (${role}) in ${company.name}`;
+          const role = members.find((member) => member.userId === person.id)?.role ?? null;
+          const roles = kind === 'company_role_changed' ? `was ${was ?? 'a member'}, now ${role ?? 'a member'}` : (role ?? was ?? 'member');
+          const sameName = members.some((member) => member.userId !== person.id && nameKey(member.name) === nameKey(person.name));
+          const about = `${person.name} (${roles}) in ${company.name}; their email address is at ${emailDomain(person.email)}${sameName ? '. NOTE: somebody else in this company already has this name; this is a different person' : ''}`;
           for (const admin of members.filter((member) => member.role === 'admin' && member.active && member.userId !== person.id)) {
-            await notices.send({ id: admin.userId, email: admin.email, name: admin.name }, 'client', kind, { about }, { key: `security:client:${admin.userId}:${kind}:${companyId}:${person.id}:${now()}` });
+            await notices.send({ id: admin.userId, email: admin.email, name: admin.name }, 'client', kind, { about }, { key: `security:client:${admin.userId}:${kind}:${companyId}:${person.id}:${token}` });
             told += 1;
           }
         }
-        await append({ type: 'system', id: null, label: 'ops console' }, 'system.client.company_admins_told', 'success', clientParty(person), source, { kind, companies: companyIds.join(' '), admins: String(told) });
+        await append({ type: 'system', id: null, label: 'ops console' }, 'system.client.company_admins_told', 'success', clientParty(person), source, { kind, companies: companyIds.join(' '), admins: String(told), ...(told === 0 ? { note: 'no client admin was told' } : {}) });
         return told;
       };
       const mailClientLink = async (user: UserRecord): Promise<Record<string, string>> => {
@@ -954,11 +978,27 @@ export async function registerOps(app: FastifyInstance, deps: OpsDeps): Promise<
       };
       const entryOf = (actor: AuditParty, action: string, target: AuditParty | null, source: string, detail: Record<string, string>): AuditInput => ({ at: now(), actor, target, action, outcome: 'success', source, detail });
       /** See Actors.record. `written` says whether the store has been given (and so, in its transaction, wrote) the entry. */
-      const recorderOf = (name: string, requester: OpsUserRecord, source: string, more: Record<string, string>, already: boolean) => {
+      /**
+       * See Actors.recheck. Synchronous, so that it can run inside a store transaction: it reads the member of staff
+       * and their session as that transaction sees them.
+       */
+      const stillActing = (ctx: OpsContext, as: 'actor'): void => {
+        const { user, session } = stores.ops.actingNow(ctx.user.id, sha256(ctx.token));
+        if (!user || !isActiveStaff(user) || !session) throw new OpsError('Your session has ended. Nothing was done. Sign in again.', 401, 'session_ended');
+        if (user.role !== ctx.user.role) throw new OpsError('Your role was changed while you were confirming this. Nothing was done. Reload the page and try again.', 403, 'role_changed');
+        void as;
+      };
+      const stillRequesting = (requester: OpsUserRecord, def: ActionDef): void => {
+        const { user } = stores.ops.actingNow(requester.id, null);
+        if (!user || !isActiveStaff(user) || (def.admin && user.role !== 'ops_admin')) throw new OpsError('The staff member who made this request can no longer make it. Reject or close it instead.', 409, 'requester_inactive');
+      };
+      const recorderOf = (name: string, requester: OpsUserRecord, source: string, more: Record<string, string>, already: boolean, recheck: () => void) => {
         const state = { written: already };
         const record =
           <T>(target: AuditParty | null, detail: Record<string, string> | (() => Record<string, string>) = {}): AuditWith<T> =>
           () => {
+            // In the transaction that makes the change: whoever is acting is still entitled to, or nothing is written.
+            recheck();
             if (state.written) return null;
             state.written = true;
             return entryOf(opsParty(requester), `ops.${name}`, target, source, { ...(typeof detail === 'function' ? detail() : detail), ...more });
@@ -1000,7 +1040,7 @@ export async function registerOps(app: FastifyInstance, deps: OpsDeps): Promise<
         if (!def || !requester || !isActiveStaff(requester) || (def.admin && requester.role !== 'ops_admin')) throw new OpsError('The staff member who made this request can no longer make it. Reject or close it instead.', 409, 'requester_inactive');
         return requester;
       };
-      const carryOut = async (item: ApprovalRecord, def: ActionDef, requester: OpsUserRecord, approver: OpsUserRecord, source: string, extra: Record<string, string>, resuming: boolean): Promise<void> => {
+      const carryOut = async (item: ApprovalRecord, def: ActionDef, requester: OpsUserRecord, approver: OpsContext, source: string, extra: Record<string, string>, resuming: boolean): Promise<void> => {
         if (carrying.has(item.id)) throw new OpsError('This request is being carried out right now. Wait for it to finish.', 409, 'in_progress');
         carrying.add(item.id);
         try {
@@ -1009,15 +1049,22 @@ export async function registerOps(app: FastifyInstance, deps: OpsDeps): Promise<
           carrying.delete(item.id);
         }
       };
-      const carryOutNow = async (item: ApprovalRecord, def: ActionDef, requester: OpsUserRecord, approver: OpsUserRecord, source: string, extra: Record<string, string>, resuming: boolean): Promise<void> => {
-        const both = { request: item.id, requestedBy: requester.email, approvedBy: approver.email, confirmed: 'yes', ...extra };
+      const carryOutNow = async (item: ApprovalRecord, def: ActionDef, requester: OpsUserRecord, by: OpsContext, source: string, extra: Record<string, string>, resuming: boolean): Promise<void> => {
+        const approver = by.user;
+        // A leftover request carried out by the member of staff who made it (single-person mode): nobody approved it, and the record says so.
+        const alone = approver.id === requester.id;
+        const both = { request: item.id, requestedBy: requester.email, approvedBy: alone ? NOBODY_APPROVED : approver.email, confirmed: 'yes', ...extra };
         // Finishing an interrupted request: if its change was made (and so recorded, in the same transaction) before
         // the interruption, it is not recorded a second time.
-        const already = resuming && (await stores.audit.query({ action: `ops.${def.name}`, from: item.requestedAt, limit: 500 })).some((entry) => entry.action === `ops.${def.name}` && entry.outcome === 'success' && entry.detail.request === item.id);
-        const recorded = recorderOf(def.name, requester, source, both, already);
+        const already = resuming && (await stores.audit.query({ action: `ops.${def.name}`, request: item.id, limit: 50 })).some((entry) => entry.action === `ops.${def.name}` && entry.outcome === 'success');
+        const recheck = () => {
+          stillActing(by, 'actor');
+          stillRequesting(requester, def);
+        };
+        const recorded = recorderOf(def.name, requester, source, both, already, recheck);
         let applied: Applied;
         try {
-          applied = await def.apply(item.params, { requester, approver, source, requestId: item.id, record: recorded.record });
+          applied = await def.apply(item.params, { requester, approver: alone ? null : approver, source, requestId: item.id, record: recorded.record, recheck });
         } catch (caught) {
           const error = caught instanceof StoreConflict ? conflictError(caught) : caught;
           if (error instanceof OpsError && !resuming) {
@@ -1035,7 +1082,7 @@ export async function registerOps(app: FastifyInstance, deps: OpsDeps): Promise<
               : null,
         );
         if (done?.status !== 'approved') throw new OpsError('This request is no longer being carried out.', 409, 'not_pending');
-        await oversee(def, item.params, item.summary, requester, approver.id === requester.id ? null : approver, target, source);
+        await oversee(def, item.params, applied.note ? `${applied.note} ${item.summary}` : item.summary, requester, alone ? null : approver, target, source);
       };
       /** How often this approver has been the one to approve this requester lately. Shown to the approver, and kept with the approval. */
       const pairHistory = async (requesterId: string, approverId: string): Promise<{ byRequester: number; byPair: number; flag: boolean }> => {
@@ -1133,8 +1180,8 @@ export async function registerOps(app: FastifyInstance, deps: OpsDeps): Promise<
           password,
         });
         // The decision is on record from the moment it is made, whatever becomes of carrying it out.
-        await decide(item, 'applying', ctx.user, () => entryOf(opsParty(ctx.user), 'ops.approval.begin', item.target, source, { request: item.id, action: item.action, requestedBy: requester.email, approvedBy: ctx.user.email, confirmed: 'yes', ...(password ? { passwordChecked: 'yes' } : {}) }));
-        await carryOut(item, def, requester, ctx.user, source, { pairApprovals30d: String(history.byPair + 1), ...(password ? { passwordChecked: 'yes' } : {}) }, false);
+        await decide(item, 'applying', ctx.user, () => entryOf(opsParty(ctx.user), 'ops.approval.begin', item.target, source, { request: item.id, action: item.action, requestedBy: requester.email, approvedBy: requester.id === ctx.user.id ? NOBODY_APPROVED : ctx.user.email, confirmed: 'yes', ...(password ? { passwordChecked: 'yes' } : {}) }));
+        await carryOut(item, def, requester, ctx, source, { pairApprovals30d: String(history.byPair + 1), ...(password ? { passwordChecked: 'yes' } : {}) }, false);
         return { redirect: `/ops/approvals/${item.id}?done=approved`, audited: true };
       });
       // A request that was approved but not (or not completely) carried out: finish it, or close it.
@@ -1158,7 +1205,7 @@ export async function registerOps(app: FastifyInstance, deps: OpsDeps): Promise<
           danger: flagOf(def.danger, item.params),
           password,
         });
-        await carryOut(item, def, requester, ctx.user, source, password ? { passwordChecked: 'yes' } : {}, true);
+        await carryOut(item, def, requester, ctx, source, password ? { passwordChecked: 'yes' } : {}, true);
         return { redirect: `/ops/approvals/${item.id}?done=approved`, audited: true };
       });
       post('/approvals/:id/abandon', { name: 'approval.abandon' }, async ({ ctx, params, source, aim, confirm }) => {
@@ -1669,8 +1716,9 @@ ${mismatched.length > 0 ? h`<div class="card"><h2>Booked WITHOUT the client’s 
           danger: deactivate,
           // Both directions are reported: taking a whole company's access away, and giving it back.
           oversight: true,
-          // Taking access away is immediate. Giving it back needs a second person.
+          // Taking access away is immediate. Giving it back needs a second person, and the password of whoever carries it out.
           fourEyes: !deactivate,
+          password: !deactivate,
           async prepare({ params, aim }) {
             const company = await companyOf(params.id);
             aim(companyParty(company));
@@ -1774,7 +1822,9 @@ ${mismatched.length > 0 ? h`<div class="card"><h2>Booked WITHOUT the client’s 
               const companyId = text(params, `company${index}`);
               if (companyId) await stores.directory.setMembership({ userId: id, companyId, role: oneOf(text(params, `role${index}`), CLIENT_ROLES, 'role') });
             }
-            return { target: clientParty(made), detail: { companies: 'already created by this request' }, redirect: `/ops/users/${id}?done=created` };
+            // (Told under this request's name: once, whether or not they were told before the interruption.)
+            const toldNow = await tellCompanyAdmins('company_access_given', made, (await stores.directory.membershipsOf(id)).map((item) => item.companyId), source, requestId ?? randomToken().slice(0, 12));
+            return { target: clientParty(made), detail: { companies: 'already created by this request' }, redirect: `/ops/users/${id}?done=created`, ...(toldNow === 0 ? { note: NOBODY_TOLD } : {}) };
           }
           const { name, email, memberships } = await newClientOf(params);
           const user: UserRecord = { id, email, name, passwordHash: null, totpSecret: null, lastTotpStep: 0, recoveryCodeHashes: [], activatedAt: null, disabledAt: null, lastSignInAt: null };
@@ -1784,8 +1834,8 @@ ${mismatched.length > 0 ? h`<div class="card"><h2>Booked WITHOUT the client’s 
             [...memberships].map(([companyId, { role }]) => ({ userId: user.id, companyId, role })),
             record(clientParty(user), { companies: [...memberships].map(([companyId, { role }]) => `${companyId}:${role}`).join(' ') }),
           );
-          await tellCompanyAdmins('company_access_given', user, [...memberships.keys()], source);
-          return { target: clientParty(user), detail: { companies: [...memberships].map(([companyId, { role }]) => `${companyId}:${role}`).join(' ') }, redirect: `/ops/users/${user.id}?done=created` };
+          const told = await tellCompanyAdmins('company_access_given', user, [...memberships.keys()], source, requestId ?? randomToken().slice(0, 12));
+          return { target: clientParty(user), detail: { companies: [...memberships].map(([companyId, { role }]) => `${companyId}:${role}`).join(' ') }, redirect: `/ops/users/${user.id}?done=created`, ...(told === 0 ? { note: NOBODY_TOLD } : {}) };
         },
       });
       page('/users/:id', {}, async (ctx, request, reply) => {
@@ -1840,36 +1890,48 @@ ${locked && h`<div class="card"><h2>Unlock</h2><p class="muted">Clears the faile
           const current = (await stores.directory.membershipsOf(user.id)).find((item) => item.companyId === company.id)?.role;
           if (current === role) throw new OpsError('The person already has that role in that company.');
           return {
-            params: { id: user.id, companyId: company.id, role },
+            params: { id: user.id, companyId: company.id, role, was: current ?? '' },
             summary: current ? `Change the role of ${user.name} <${user.email}> in ${describe(company)} from ${current} to ${role}` : `Attach ${user.name} <${user.email}> to ${describe(company)} with the role ${role}`,
             warnings: [await domainCheck(user.email, company, user.id)],
           };
         },
-        async apply(params, { source, record }) {
+        async apply(params, { source, record, requestId }) {
           const user = await clientOf(params.id);
           const company = await companyOf(params.companyId);
           const role = oneOf(params.role ?? '', CLIENT_ROLES, 'role');
-          await stores.directory.setMembership({ userId: user.id, companyId: company.id, role }, record(clientParty(user), { company: company.id, role }));
-          await tellCompanyAdmins('company_access_given', user, [company.id], source);
-          return { target: clientParty(user), detail: { company: company.id, role }, redirect: `/ops/users/${user.id}?done=saved` };
+          const was = params.was || null;
+          await stores.directory.setMembership({ userId: user.id, companyId: company.id, role }, record(clientParty(user), { company: company.id, role, ...(was ? { was } : {}) }));
+          // The company's other admins are told, and so is the person: somebody put back after being removed, or
+          // whose role was changed (an admin made an approver), learns it from Global Connect and not by finding out.
+          const token = requestId ?? randomToken().slice(0, 12);
+          const told = await tellCompanyAdmins(was ? 'company_role_changed' : 'company_access_given', user, [company.id], source, token, was);
+          await tellPerson(user, was ? `your role in ${company.name} was changed from ${was} to ${role}` : `you were given access to ${company.name} as ${role}`, token);
+          return { target: clientParty(user), detail: { company: company.id, role }, redirect: `/ops/users/${user.id}?done=saved`, ...(told === 0 ? { note: NOBODY_TOLD } : {}) };
         },
       });
       action('/users/:id/memberships/remove', {
         name: 'client.membership.remove',
         danger: true,
         oversight: true,
+        // Taking a company's ADMIN out of it (the person who would be told of a new login there) asks for the password.
+        password: (params) => params.was === 'admin',
         async prepare({ form: input, params, aim }) {
           const user = await clientOf(params.id);
           aim(clientParty(user));
           const company = await companyOf(text(input, 'companyId'));
           const role = (await stores.directory.membershipsOf(user.id)).find((item) => item.companyId === company.id)?.role;
           if (!role) throw new OpsError('The person is not in that company.');
-          return { params: { id: user.id, companyId: company.id }, summary: `Remove ${user.name} <${user.email}> (${role}) from ${describe(company)}`, warnings: [`They lose access to this company at once.${config.fourEyes ? ' Putting them back needs a second staff member.' : ''}`] };
+          return { params: { id: user.id, companyId: company.id, was: role }, summary: `Remove ${user.name} <${user.email}> (${role}) from ${describe(company)}`, warnings: [`They lose access to this company at once.${config.fourEyes ? ' Putting them back needs a second staff member.' : ''}`] };
         },
-        async apply(params, { record }) {
+        async apply(params, { record, source, requestId }) {
           const user = await clientOf(params.id);
-          await stores.directory.removeMembership(user.id, params.companyId ?? '', record(clientParty(user), { company: params.companyId ?? '' }));
-          return { target: clientParty(user), detail: { company: params.companyId ?? '' }, redirect: `/ops/users/${user.id}?done=saved` };
+          const company = await companyOf(params.companyId);
+          await stores.directory.removeMembership(user.id, company.id, record(clientParty(user), { company: company.id, ...(params.was ? { was: params.was } : {}) }));
+          // The person removed is told, and so are the admins who remain.
+          const token = requestId ?? randomToken().slice(0, 12);
+          const told = await tellCompanyAdmins('company_access_removed', user, [company.id], source, token, params.was || null);
+          await tellPerson(user, `your access to ${company.name}${params.was ? ` (${params.was})` : ''} was removed`, token);
+          return { target: clientParty(user), detail: { company: company.id }, redirect: `/ops/users/${user.id}?done=saved`, ...(told === 0 ? { note: NOBODY_TOLD } : {}) };
         },
       });
       const linkable = async (id: string | undefined): Promise<UserRecord> => {
@@ -1889,11 +1951,12 @@ ${locked && h`<div class="card"><h2>Unlock</h2><p class="muted">Clears the faile
           const user = await linkable(params.id);
           return { params: { id: user.id }, summary: `Email an activation link to client ${user.name} <${user.email}>`, warnings: [`An email with a new link, valid for 72 hours, will be sent to ${maskEmail(user.email)}. Any earlier link stops working. The link is never shown to staff.`] };
         },
-        async apply(params, { source }) {
+        async apply(params, { source, requestId, recheck }) {
           const user = await linkable(params.id);
+          recheck();
           const mailed = await mailClientLink(user);
-          await tellCompanyAdmins('company_activation_sent', user, (await stores.directory.membershipsOf(user.id)).map((item) => item.companyId), source);
-          return { target: clientParty(user), detail: mailed, redirect: `/ops/users/${user.id}?done=mailed_${mailed.email}` };
+          const told = await tellCompanyAdmins('company_activation_sent', user, (await stores.directory.membershipsOf(user.id)).map((item) => item.companyId), source, requestId ?? randomToken().slice(0, 12));
+          return { target: clientParty(user), detail: { ...mailed, clientAdminsTold: told === 0 ? 'no client admin was told' : String(told) }, redirect: `/ops/users/${user.id}?done=mailed_${mailed.email}`, ...(told === 0 ? { note: NOBODY_TOLD } : {}) };
         },
       });
       const resettable = async (id: string | undefined): Promise<UserRecord> => {
@@ -1942,9 +2005,10 @@ ${locked && h`<div class="card"><h2>Unlock</h2><p class="muted">Clears the faile
             ],
           };
         },
-        async apply(params, { requester, approver, source, requestId }) {
+        async apply(params, { requester, approver, source, requestId, recheck }) {
           const user = await clientOf(params.id);
           if (user.disabledAt) throw new OpsError('Re-enable this person first.');
+          recheck();
           // NOTHING is cleared here. The reset is put down to happen after the delay; the client is told now, can cancel
           // it by simply signing in, and so can any ops admin (see auth/authenticatorResets.ts). One reset per request,
           // however often this is carried out.
@@ -1964,6 +2028,8 @@ ${locked && h`<div class="card"><h2>Unlock</h2><p class="muted">Clears the faile
           fourEyes,
           // Giving access back (re-enabling) and disabling a person are reported to the oversight address.
           oversight: fourEyes || name === 'client.disable',
+          // Giving access back (re-enabling: the old password and authenticator work again) asks for the password.
+          password: fourEyes,
           danger: say.danger,
           async prepare({ params, aim }) {
             const user = await clientOf(params.id);
@@ -1973,6 +2039,7 @@ ${locked && h`<div class="card"><h2>Unlock</h2><p class="muted">Clears the faile
           },
           async apply(params, actors) {
             const user = await clientOf(params.id);
+            actors.recheck();
             const detail = await run(user, actors);
             return { target: clientParty(user), detail: detail ?? {}, redirect: `/ops/users/${user.id}?done=${flash}` };
           },
@@ -1981,7 +2048,7 @@ ${locked && h`<div class="card"><h2>Unlock</h2><p class="muted">Clears the faile
       simple('revoke-sessions', 'client.revoke_sessions', 'revoked', { verb: 'Revoke all sessions of', consequence: (sessions) => `Ends their ${sessions}. They are signed out everywhere and can sign in again.` }, async (user, { requester, source }) => ({ sessions: String(await revokeClientSessions(requester, user, source, 'revoked by ops')) }));
       simple('disable', 'client.disable', 'disabled', { verb: 'Disable', danger: true, consequence: (sessions) => `They cannot sign in until re-enabled${TWO}. Ends their ${sessions} and cancels any unused activation link.` }, async (user, { requester, source, record }) => {
         // On record in the transaction that disables the person; what follows only clears up after it.
-        await stores.directory.updateUser(user.id, (current) => ({ ...current, disabledAt: now() }), record(clientParty(user)));
+        await stores.directory.updateUser(user.id, (current) => ({ ...current, disabledAt: current.disabledAt ?? now() }), record(clientParty(user)));
         await stores.auth.activations.deleteWhere({ userId: user.id });
         await revokeClientSessions(requester, user, source, 'user disabled');
         // A reset that was waiting has nobody left to reset.
@@ -1994,9 +2061,12 @@ ${locked && h`<div class="card"><h2>Unlock</h2><p class="muted">Clears the faile
         'client.enable',
         'enabled',
         { verb: 'Re-enable', consequence: () => 'They can sign in again with the password and authenticator they had before.' },
-        async (user, { record }) => {
+        async (user, { record, source, requestId }) => {
           await stores.directory.updateUser(user.id, (current) => ({ ...current, disabledAt: null }), record(clientParty(user)));
-          await notices.send({ id: user.id, email: user.email, name: user.name }, 'client', 'account_enabled');
+          const token = requestId ?? randomToken().slice(0, 12);
+          await notices.send({ id: user.id, email: user.email, name: user.name }, 'client', 'account_enabled', {}, { key: `security:client:${user.id}:account_enabled:${token}` });
+          // A login that works again in their company: its admins are told, as for a new one.
+          await tellCompanyAdmins('company_person_enabled', user, (await stores.directory.membershipsOf(user.id)).map((item) => item.companyId), source, token);
         },
         true,
       );
@@ -2080,7 +2150,7 @@ ${locked && h`<div class="card"><h2>Unlock</h2><p class="muted">Clears the faile
           aim({ type: 'ops', id: null, label: email });
           return { params: { name, email, role }, summary: `Invite ${name} <${email}> as staff with the role ${role}`, warnings: ['This creates a new member of staff, who will be able to act on client accounts. Approve only if you know this person and this address.', `An activation email will be sent to ${maskEmail(email)}.`] };
         },
-        async apply(params, { requester, approver, source, requestId }) {
+        async apply(params, { requester, approver, source, requestId, recheck }) {
           // Carried out before and interrupted after the account was made: the account is this request's, the email is sent again.
           const begun = requestId ? await stores.ops.users.findByEmail(needEmail(params)) : null;
           if (begun && begun.activatedAt === null && !begun.disabledAt && begun.name === params.name && begun.role === params.role) {
@@ -2088,6 +2158,7 @@ ${locked && h`<div class="card"><h2>Unlock</h2><p class="muted">Clears the faile
             return { target: opsParty(begun), detail: { role: begun.role, ...mailed }, redirect: `/ops/staff/${begun.id}?done=mailed_${mailed.email}` };
           }
           const { name, email, role } = await newStaffOf(params);
+          recheck();
           // On its own line in the audit log, where it is looked for: somebody new can now act as staff. Written in the
           // transaction that creates the account. (This action's own entry says what became of the email, which is only
           // known afterwards, so it follows.)
@@ -2141,6 +2212,7 @@ ${
           async apply(params, actors) {
             const user = await staffOf(params.id);
             await check(user, params, actors.requester.id, true);
+            actors.recheck();
             const detail = await run(user, params, actors);
             return { target: opsParty(user), detail: detail ?? {}, redirect: `/ops/staff/${user.id}?done=${options.flash === 'mailed' ? `mailed_${detail?.email ?? 'queued'}` : options.flash}` };
           },
@@ -2182,7 +2254,7 @@ ${
             user.id,
             (current, everyone) => {
               assertAnotherAdmin(current, everyone());
-              return { ...current, disabledAt: now() };
+              return { ...current, disabledAt: current.disabledAt ?? now() };
             },
             record(opsParty(user)),
           );
@@ -2235,7 +2307,8 @@ ${
         },
         async (user, params, { requester, source }) => {
           if (user.activatedAt !== null) {
-            const total = await opsAuth.clearCredentials(user.id);
+            // The last-admin rule is checked in the transaction that clears the account (clearing it makes it inactive).
+            const total = await opsAuth.clearCredentials(user.id, (current, everyone) => assertAnotherAdmin(current, everyone()));
             await append(opsParty(requester), 'ops.session_revoked', 'success', opsParty(user), source, { sessions: String(total), why: 'authenticator reset' });
           }
           return { identityVerification: params.identityVerification ?? '', ...(await mailStaffLink(await staffOf(user.id))) };

@@ -66,6 +66,11 @@ export const SECURITY_NOTICES = {
   // `about`: the person's name and role and the company's name (typed text, made plain). Never an address or a link.
   company_access_given: (data: { about?: string }) => [`Global Connect staff gave a person access to a company you administer: ${typed(data.about, 300)}.`, 'If you do not know this person or did not ask for this, tell Global Connect at once.'],
   company_activation_sent: (data: { about?: string }) => [`Global Connect staff sent an activation link, by email, to a person in a company you administer: ${typed(data.about, 300)}. Once they have used it they can sign in.`, 'If you do not know this person or did not ask for this, tell Global Connect at once.'],
+  company_access_removed: (data: { about?: string }) => [`Global Connect staff removed a person from a company you administer: ${typed(data.about, 300)}.`, 'If you did not ask for this, tell Global Connect at once.'],
+  company_role_changed: (data: { about?: string }) => [`Global Connect staff changed a person’s role in a company you administer: ${typed(data.about, 300)}.`, 'If you did not ask for this, tell Global Connect at once.'],
+  company_person_enabled: (data: { about?: string }) => [`Global Connect staff re-enabled the account of a person in a company you administer: ${typed(data.about, 300)}. They can sign in again with the password and authenticator they had before.`, 'If you did not ask for this, tell Global Connect at once.'],
+  // To the person themselves, when staff give, change or take away their access to a company.
+  own_company_access: (data: { about?: string }) => [`Global Connect staff changed your access to a company: ${typed(data.about, 300)}.`, 'If you did not expect this, tell Global Connect at once.'],
 } satisfies Record<string, (data: { until?: number; delayMs?: number; about?: string }) => string[]>;
 export type SecurityNotice = keyof typeof SECURITY_NOTICES;
 

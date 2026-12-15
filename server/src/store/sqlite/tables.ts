@@ -63,6 +63,10 @@ export class SqlTable<T extends object> implements Table<T> {
   }
 
   async get(key: string): Promise<T | null> {
+    return this.getNow(key);
+  }
+  /** The same read, synchronously: for a check made inside a transaction that is already open. */
+  getNow(key: string): T | null {
     const found = this.db.get<{ data: string }>(`SELECT data FROM ${this.name} WHERE key = ?`, key);
     return found ? this.decode(key, found.data) : null;
   }

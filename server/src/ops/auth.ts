@@ -389,8 +389,12 @@ export class OpsAuthService {
   }
 
   /** Removes password, authenticator key and recovery codes and ends every session. */
-  async clearCredentials(userId: string): Promise<number> {
-    const user = await this.ops.users.update(userId, (current) => ({ ...current, passwordHash: null, totpSecret: null, recoveryCodeHashes: [], activatedAt: null }));
+  async clearCredentials(userId: string, guard?: (current: OpsUserRecord, everyone: () => OpsUserRecord[]) => void): Promise<number> {
+    // `guard` runs in the transaction that clears the account (it may throw): a rule about the staff as a whole is checked there.
+    const user = await this.ops.users.update(userId, (current, everyone) => {
+      guard?.(current, everyone);
+      return { ...current, passwordHash: null, totpSecret: null, recoveryCodeHashes: [], activatedAt: null };
+    });
     if (!user) throw new ApiError('not_found');
     await this.ops.activations.deleteWhere({ userId });
     await this.lockout.unlock([`email:${user.email}`, `user:${user.id}`]);

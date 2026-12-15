@@ -332,6 +332,13 @@ export interface OpsStore {
   passwordResets: Table<PasswordResetRecord>;
   /** Confirmation tokens that have been used, by their random part, until they would have expired anyway. A token works once. */
   confirmations: Table<{ expiresAt: number }>;
+  /**
+   * WHO IS ACTING, READ NOW AND SYNCHRONOUSLY: the member of staff as stored at this instant and whether the session
+   * (by the hash of its token) still exists. It is a plain read on the same database, so called from inside another
+   * store's transaction (an `audit` builder runs there) it sees exactly what that transaction sees: a member of
+   * staff disabled, demoted or signed out a moment earlier, by anybody, is seen as such before the change is written.
+   */
+  actingNow(userId: string, sessionKey: string | null): { user: OpsUserRecord | null; session: boolean };
 }
 
 // --- Audit log -----------------------------------------------------------------
@@ -373,6 +380,8 @@ export interface AuditFilter {
   actor?: string;
   target?: string;
   action?: string;
+  /** Only entries whose detail names exactly this approval request (`detail.request`). */
+  request?: string;
   from?: number;
   to?: number;
   limit?: number;

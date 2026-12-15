@@ -153,7 +153,7 @@ async function activateClient(email: string, password = PASSWORD) {
 
 /** One staff member asks, a different one approves. Returns the approver's reply and the request id. */
 /** Approving these asks the approver for their password again: staff management, company create and re-point, a change of a company's payment-approval rule, client authenticator reset. */
-const PASSWORD_APPROVALS = ['ops.staff.invite', 'ops.staff.role', 'ops.staff.disable', 'ops.staff.enable', 'ops.staff.activation_link', 'ops.staff.unlock', 'ops.staff.reset_authenticator', 'ops.company.create', 'ops.company.edit', 'ops.company.approvals', 'ops.company.margin', 'ops.client.reset_authenticator', 'ops.client.create', 'ops.client.membership.set', 'ops.client.activation_link'];
+const PASSWORD_APPROVALS = ['ops.staff.invite', 'ops.staff.role', 'ops.staff.disable', 'ops.staff.enable', 'ops.staff.activation_link', 'ops.staff.unlock', 'ops.staff.reset_authenticator', 'ops.company.create', 'ops.company.edit', 'ops.company.approvals', 'ops.company.margin', 'ops.client.reset_authenticator', 'ops.client.create', 'ops.client.membership.set', 'ops.client.activation_link', 'ops.client.enable', 'ops.company.reactivate'];
 
 async function fourEyes(requester: Staff, approver: Staff, url: string, form: Record<string, string> = {}) {
   const asked = await requester.act(url, form);
@@ -470,9 +470,9 @@ test('ops: every action needs its confirmation (bound to session, action and pay
   // SINGLE-PERSON MODE: which confirmation pages asked the one person for their password. Exactly these.
   if (SINGLE) {
     assert.deepEqual(askedForPassword.sort(), [
-      '/ops/approvals/:id/approve', '/ops/companies', '/ops/companies/:id', '/ops/companies/:id/approvals',
+      '/ops/approvals/:id/approve', '/ops/companies', '/ops/companies/:id', '/ops/companies/:id/approvals', '/ops/companies/:id/reactivate',
       '/ops/staff', '/ops/staff/:id/activation-link', '/ops/staff/:id/disable', '/ops/staff/:id/enable', '/ops/staff/:id/reset-authenticator', '/ops/staff/:id/role', '/ops/staff/:id/unlock',
-      '/ops/users', '/ops/users/:id/activation-link', '/ops/users/:id/memberships', '/ops/users/:id/reset-authenticator',
+      '/ops/users', '/ops/users/:id/activation-link', '/ops/users/:id/enable', '/ops/users/:id/memberships', '/ops/users/:id/memberships/remove', '/ops/users/:id/reset-authenticator',
     ]);
     assert.deepEqual((await h.stores.ops.approvals.list()).map((item) => item.id).sort(), ['req_left_approve', 'req_left_cancel', 'req_left_reject']);
   }
@@ -2286,6 +2286,12 @@ singlePerson('ops: ONE member of staff changes a company’s FX margin, in perce
   assert.equal((await olu.act('/ops/approvals/req_left1/approve')).status, 303);
   assert.equal((await stored())?.defaultBps, 15);
   assert.equal((await h.stores.ops.approvals.get('req_left1'))?.status, 'approved');
+  // ON RECORD AS WHAT IT WAS: carried out by the member of staff who made it, approved by NOBODY. (It used to name
+  // that person as their own approver.) The margin record and the request's own entries say the same.
+  for (const name of ['ops.company.margin', 'ops.approval.begin', 'ops.approval.approve']) {
+    assert.deepEqual((await audit(name)).filter((entry) => entry.detail.request === 'req_left1').map((entry) => [entry.actor.label, entry.detail.approvedBy]), [[olu.email, 'nobody (single-person mode)']], name);
+  }
+  assert.match((await audit('ops.margin.changed')).find((entry) => entry.detail.by === olu.email)?.detail.approvedBy ?? '', /^nobody/);
   // The second was written against the margin as it was: it has moved, so it is refused and stays to be cancelled.
   const moved = await admin.act('/ops/approvals/req_left2/approve');
   assert.match(moved.body, /changed by somebody else since you opened this/);
@@ -2297,6 +2303,8 @@ singlePerson('ops: ONE member of staff changes a company’s FX margin, in perce
   h.clock.advance(1000);
   assert.equal((await admin.act('/ops/approvals/req_left4/approve')).status, 303);
   assert.equal((await stored())?.defaultBps, 45);
+  // (Carried out by somebody else: that person IS named as having approved it.)
+  assert.deepEqual((await audit('ops.company.margin')).filter((entry) => entry.detail.request === 'req_left4').map((entry) => entry.detail.approvedBy), [admin.email]);
   assert.equal((await olu.act('/ops/approvals/req_left3/cancel')).status, 303);
   assert.equal((await audit('ops.margin.changed')).length, 4);
   // Nothing is waiting any more: the Approvals page leaves the navigation (it is still there by its address).
@@ -2463,7 +2471,8 @@ singlePerson('SINGLE-PERSON MODE: one member of staff, alone, carries out every 
   // THE COMPANY'S OWN ADMINISTRATOR IS TOLD, by email and in the app: who, with what role, in which company. No address, no link.
   const toldAmira = h.outbox.sent.filter((message) => message.to === AMIRA && /Security notice/.test(message.subject));
   assert.equal(toldAmira.length, 1);
-  assert.match(toldAmira[0]?.text ?? '', /Global Connect staff gave a person access to a company you administer: Chidi Eze \(creator\) in Northfield Trading Ltd\.\nIf you do not know this person or did not ask for this, tell Global Connect at once\./);
+  assert.match(toldAmira[0]?.text ?? '', /Global Connect staff gave a person access to a company you administer: Chidi Eze \(creator\) in Northfield Trading Ltd; their email address is at tideway\[\.\]example\.\nIf you do not know this person or did not ask for this, tell Global Connect at once\./);
+  // (The DOMAIN of the new person's address is said, written so that no mail program makes a link of it; never the address.)
   assert.doesNotMatch(toldAmira[0]?.text ?? '', /https?:|chidi@|tideway\.example/);
   assert.ok((await h.notifier.list('usr_amira')).items.some((item) => item.category === 'security' && /Chidi Eze \(creator\) in Northfield Trading Ltd/.test(item.body)));
   assert.deepEqual((await audit('system.client.company_admins_told')).map((entry) => [entry.detail.kind, entry.detail.admins]).reverse(), [['company_access_given', '0'], ['company_activation_sent', '0'], ['company_access_given', '1']]);
@@ -2471,10 +2480,10 @@ singlePerson('SINGLE-PERSON MODE: one member of staff, alone, carries out every 
   await h.stores.directory.saveUser({ id: 'usr_new', email: 'new.person@northfield.example', name: 'New Person', passwordHash: null, totpSecret: null, lastTotpStep: 0, recoveryCodeHashes: [], activatedAt: null });
   await h.stores.directory.setMembership({ userId: 'usr_new', companyId: 'co_northfield', role: 'approver' });
   await alone('/ops/users/usr_new/activation-link', {}, true);
-  assert.match(h.outbox.sent.filter((message) => message.to === AMIRA).at(-1)?.text ?? '', /Global Connect staff sent an activation link, by email, to a person in a company you administer: New Person \(approver\) in Northfield Trading Ltd\. Once they have used it they can sign in\./);
-  // DISABLED and RE-ENABLED: both reported, neither takes the password.
+  assert.match(h.outbox.sent.filter((message) => message.to === AMIRA).at(-1)?.text ?? '', /Global Connect staff sent an activation link, by email, to a person in a company you administer: New Person \(approver\) in Northfield Trading Ltd; their email address is at northfield\[\.\]example\. Once they have used it they can sign in\./);
+  // DISABLED and RE-ENABLED: both reported. Re-enabling gives a login back (the old password and authenticator work again): password.
   await alone(`/ops/users/${userId}/disable`, {}, false);
-  await alone(`/ops/users/${userId}/enable`, {}, false);
+  await alone(`/ops/users/${userId}/enable`, {}, true);
   // THE PAYMENT-APPROVAL RULE of a company: password.
   await alone(`/ops/companies/${companyId}/approvals`, { approvalsRequired: '0' }, true);
   assert.equal((await h.stores.directory.getCompany(companyId))?.approvalsRequired, 0);
@@ -2529,7 +2538,7 @@ singlePerson('SINGLE-PERSON MODE: one member of staff, alone, carries out every 
     assert.match(message.text, new RegExp(`\\nBy: admin\\[@\\]globalconnect\\[\\.\\]example \\(alone: the console is in single-person mode\\)\\nWhen: 2026-`));
     assert.doesNotMatch(`${message.text}${message.html}`, /https?:|<a |code=|[A-Z2-7]{5}-[A-Z2-7]{5}-/);
   }
-  assert.match(sent[1]?.text ?? '', /What: Create client user Chidi Eze/);
+  assert.match(sent[1]?.text ?? '', /What: NO CLIENT ADMIN WAS TOLD: the company has no other active client admin\. Create client user Chidi Eze/);
   assert.match(sent[8]?.text ?? '', /What: Change the FX margin for company “Tideway Ltd” \([\w-]+\) TO default 0\.75%; forwards as spot \(was default 0\.50%; forwards as spot, the server default\)\./);
   // ORDINARY MAIL VOLUME CANNOT HOLD ONE BACK: the same address has had far more ordinary notifications than it is sent in an hour.
   for (let n = 0; n < 6; n += 1) await h.mail.enqueue({ to: DIRECTOR, template: 'notification.digest', data: {}, key: `flood:${n}`, category: 'payments' } as never);
@@ -2883,4 +2892,257 @@ test('staff reset link completed 10 times at once with 10 valid recovery codes: 
   assert.equal(results.filter((result) => result.status === 'fulfilled').length, 1, JSON.stringify(results.map((result) => (result.status === 'fulfilled' ? 'done' : (result.reason as { options?: { reason?: string } }).options?.reason))));
   assert.ok(results.every((result) => result.status === 'fulfilled' || (result.reason as { options?: { reason?: string } }).options?.reason === 'reset_invalid'));
   assert.equal((await h.stores.ops.users.get(admin.id))?.recoveryCodeHashes.length, 9, 'one recovery code was spent: the winner’s');
+});
+
+// --- After the second review ---------------------------------------------------------------------------------------
+
+const mailsTo = (to: string) => h.outbox.sent.filter((message) => message.to === to);
+const inApp = async (userId: string) => (await h.notifier.list(userId)).items.filter((item) => item.category === 'security').map((item) => item.body);
+const oversightSaid = () => mailsTo('director@oversight.example').map((message) => message.text.split('\n').find((line) => line.startsWith('What:')) ?? '');
+
+singlePerson('review 1: a company’s admin cannot be taken out of the way unseen: removing them asks for the password and tells them; a login created while nobody can be told says so to oversight; putting them back tells them', async () => {
+  h = await harness({ fourEyes: false, opsOversightEmails: ['director@oversight.example'] });
+  // Castlebrook's admins are Ben and Dana; only Ben has activated, so he is its one active admin.
+  await h.activate(BEN);
+  const admin = await staff();
+  const before = mailsTo(BEN).length;
+  // 1. Removing an ADMIN asks for the password (removing somebody who is not one does not).
+  assert.match((await admin.browser.post('/ops/users/usr_ben/memberships/remove', { companyId: 'co_castlebrook' })).body, /name="password"/);
+  assert.equal((await admin.act('/ops/users/usr_ben/memberships/remove', { companyId: 'co_castlebrook' })).status, 303);
+  // Ben is TOLD, by email and in the app.
+  assert.match(mailsTo(BEN).at(-1)?.text ?? '', /Global Connect staff changed your access to a company: your access to Castlebrook[^.]*\(admin\) was removed\.\nIf you did not expect this, tell Global Connect at once\./);
+  assert.ok((await inApp('usr_ben')).some((body) => /was removed/.test(body)));
+  // Nobody is left to tell at the company: oversight is told THAT, first.
+  assert.match(oversightSaid().at(-1) ?? '', /^What: NO CLIENT ADMIN WAS TOLD: the company has no other active client admin\. Remove Ben Okoro/);
+  // 2. A new admin, under the removed admin's NAME, at an address of the staff member's choosing.
+  assert.equal((await admin.act('/ops/users', { name: 'Ben Okoro', email: 'mallory@elsewhere.example', company1: 'co_castlebrook', role1: 'admin' })).status, 303);
+  assert.match(oversightSaid().at(-1) ?? '', /^What: NO CLIENT ADMIN WAS TOLD: the company has no other active client admin\. Create client user Ben Okoro/);
+  const mallory = (await h.stores.directory.findUserByEmail('mallory@elsewhere.example'))?.id ?? '';
+  // An activation link while nobody can be told: said plainly, to oversight and in the audit log.
+  assert.equal((await admin.act(`/ops/users/${mallory}/activation-link`)).status, 303);
+  assert.match(oversightSaid().at(-1) ?? '', /^What: NO CLIENT ADMIN WAS TOLD: the company has no other active client admin\. Email an activation link/);
+  assert.equal((await audit('ops.client.activation_link')).find((entry) => entry.outcome === 'success')?.detail.clientAdminsTold, 'no client admin was told');
+  assert.deepEqual((await audit('system.client.company_admins_told')).map((entry) => [entry.detail.kind, entry.detail.admins, entry.detail.note]).reverse(), [
+    ['company_access_removed', '0', 'no client admin was told'],
+    ['company_access_given', '0', 'no client admin was told'],
+    ['company_activation_sent', '0', 'no client admin was told'],
+  ]);
+  // 3. Ben is put back: he is told that too. (He used to end these three steps having heard nothing at all.)
+  assert.equal((await admin.act('/ops/users/usr_ben/memberships', { companyId: 'co_castlebrook', role: 'admin' })).status, 303);
+  const told = mailsTo(BEN).slice(before).map((message) => message.text);
+  assert.equal(told.length, 2, JSON.stringify(told));
+  assert.match(told[1] ?? '', /Global Connect staff changed your access to a company: you were given access to Castlebrook[^.]* as admin\./);
+  assert.equal((await inApp('usr_ben')).length, 2);
+  for (const text of told) assert.doesNotMatch(text, /https?:\/\/|mallory@/);
+  // A member who is NOT an admin: no password to remove them, and they are told all the same.
+  await h.stores.directory.setMembership({ userId: mallory, companyId: 'co_northfield', role: 'creator' });
+  assert.doesNotMatch((await admin.browser.post(`/ops/users/${mallory}/memberships/remove`, { companyId: 'co_northfield' })).body, /name="password"/);
+});
+
+singlePerson('review 1, 7, 8: a role change away from admin tells the person and the other admins; the notice gives the new person’s email DOMAIN and flags a name somebody already has; re-enabling a client and reactivating a company ask for the password, and the admins are told of the re-enabling', async () => {
+  h = await harness({ fourEyes: false, opsOversightEmails: ['director@oversight.example'] });
+  await h.activate(AMIRA);
+  await h.activate(DANA);
+  const admin = await staff();
+  const olu = await staff('olu@globalconnect.example', 'ops');
+  // Amira, an admin of Northfield, is made an approver.
+  const page = await admin.browser.post('/ops/users/usr_amira/memberships', { companyId: 'co_northfield', role: 'approver' });
+  assert.match(page.body, /name="password"/);
+  assert.equal((await admin.act('/ops/users/usr_amira/memberships', { companyId: 'co_northfield', role: 'approver' })).status, 303);
+  assert.match(mailsTo(AMIRA).at(-1)?.text ?? '', /changed your access to a company: your role in Northfield Trading Ltd was changed from admin to approver\./);
+  assert.match(mailsTo(DANA).at(-1)?.text ?? '', /Global Connect staff changed a person’s role in a company you administer: Amira Shah \(was admin, now approver\) in Northfield Trading Ltd; their email address is at northfield\[\.\]example\./);
+  // A new login under the name of somebody already there: the remaining admin is given what staff could not choose
+  // (the domain of the address), and is told the name is already somebody else's. Never the address itself.
+  assert.equal((await admin.act('/ops/users', { name: 'Amira Shah', email: 'mallory@elsewhere.example', company1: 'co_northfield', role1: 'approver' })).status, 303);
+  const notice = mailsTo(DANA).at(-1)?.text ?? '';
+  assert.match(notice, /gave a person access to a company you administer: Amira Shah \(approver\) in Northfield Trading Ltd; their email address is at elsewhere\[\.\]example\. NOTE: somebody else in this company already has this name; this is a different person\./);
+  assert.doesNotMatch(notice, /mallory|https?:\/\//);
+  assert.ok((await inApp('usr_dana')).some((body) => /elsewhere/.test(body) && /already has this name/.test(body)));
+  // RE-ENABLING a client gives back a login that works with the old password and authenticator: password, for the
+  // `ops` role too (it may still do it), and the company's admins are told.
+  await h.stores.directory.updateUser('usr_amira', (user) => ({ ...user, disabledAt: h.clock.now }));
+  assert.match((await olu.browser.post('/ops/users/usr_amira/enable')).body, /name="password"/);
+  const mails = mailsTo(DANA).length;
+  assert.equal((await olu.act('/ops/users/usr_amira/enable')).status, 303);
+  assert.equal((await h.stores.directory.getUser('usr_amira'))?.disabledAt ?? null, null);
+  assert.equal(mailsTo(DANA).length, mails + 1);
+  assert.match(mailsTo(DANA).at(-1)?.text ?? '', /re-enabled the account of a person in a company you administer: Amira Shah \(approver\) in Northfield Trading Ltd; [^\n]*They can sign in again with the password and authenticator they had before\./);
+  // REACTIVATING a company: password. Deactivating it: none (it takes access away).
+  assert.doesNotMatch((await olu.browser.post('/ops/companies/co_castlebrook/deactivate')).body, /name="password"/);
+  assert.equal((await olu.act('/ops/companies/co_castlebrook/deactivate')).status, 303);
+  assert.match((await olu.browser.post('/ops/companies/co_castlebrook/reactivate')).body, /name="password"/);
+  const wrong = await olu.browser.post('/ops/companies/co_castlebrook/reactivate', { _confirm: confirmTokenOf((await olu.browser.post('/ops/companies/co_castlebrook/reactivate')).body) as string, password: 'not the password' });
+  assert.equal(wrong.status, 400);
+  assert.ok((await h.stores.directory.getCompany('co_castlebrook'))?.deactivatedAt);
+  assert.equal((await olu.act('/ops/companies/co_castlebrook/reactivate')).status, 303);
+  assert.equal((await h.stores.directory.getCompany('co_castlebrook'))?.deactivatedAt ?? null, null);
+});
+
+test('review 5: whoever is acting is checked again in the transaction that makes the change: a member of staff disabled DURING the provider call inside “create company” gets nothing created and no success entry (and the same for the approver and the requester of a request)', async () => {
+  const form = { name: 'Probe Co', provider: 'provider-a', providerAccountId: 'sample-account-0002', providerContactId: 'sample-contact-0002' };
+  const made = async () => (await h.stores.directory.listCompanies()).filter((company) => company.name === 'Probe Co').length;
+  /** After the confirmation has been accepted (every check made on arrival has passed), the next question to the provider is where `then` happens. */
+  const duringProviderCall = (then: () => Promise<void>) => {
+    const confirmations = h.stores.ops.confirmations;
+    const mutate = confirmations.mutate.bind(confirmations);
+    const registry = h.registry as unknown as { accountExists: (...args: unknown[]) => Promise<boolean> };
+    const accountExists = registry.accountExists.bind(registry);
+    let armed = false;
+    let happened = false;
+    confirmations.mutate = (async (...args: Parameters<typeof mutate>) => {
+      armed = true;
+      return mutate(...args);
+    }) as typeof mutate;
+    registry.accountExists = async (...args) => {
+      if (armed && !happened) {
+        happened = true;
+        await then();
+      }
+      return accountExists(...args);
+    };
+    return () => {
+      confirmations.mutate = mutate;
+      registry.accountExists = accountExists;
+      return happened;
+    };
+  };
+  const remove = async (id: string) => {
+    await h.stores.ops.users.update(id, (user) => ({ ...user, disabledAt: h.clock.now }));
+    await h.opsAuth.revokeAllSessions(id);
+  };
+  if (SINGLE) {
+    h = await harness({ opsOversightEmails: ['director@oversight.example'] });
+    const admin = await staff();
+    await staff('other@globalconnect.example', 'ops_admin');
+    const page = await admin.browser.post('/ops/companies', form);
+    const restore = duringProviderCall(() => remove(admin.id));
+    const reply = await admin.browser.post('/ops/companies', { ...form, _confirm: confirmTokenOf(page.body) as string, password: OPS_PASSWORD });
+    assert.equal(restore(), true, 'the provider was asked after the confirmation was accepted');
+    assert.equal(reply.status, 401, reply.body.slice(-300));
+    assert.equal(await made(), 0, 'nothing was created');
+    assert.equal((await audit('ops.company.create')).filter((entry) => entry.outcome === 'success').length, 0);
+    assert.equal((await audit('ops.oversight')).length, 0);
+    return;
+  }
+  // TWO-PERSON MODE: approving. The approver, or the requester, is disabled during the provider call.
+  for (const who of ['approver', 'requester'] as const) {
+    h = await harness();
+    const { admin, second } = await pair();
+    await staff('other@globalconnect.example', 'ops_admin');
+    const id = idOf((await admin.act('/ops/companies', form)).location);
+    const page = await second.browser.post(`/ops/approvals/${id}/approve`);
+    const restore = duringProviderCall(() => remove(who === 'approver' ? second.id : admin.id));
+    const reply = await second.browser.post(`/ops/approvals/${id}/approve`, { _confirm: confirmTokenOf(page.body) as string, password: OPS_PASSWORD });
+    assert.equal(restore(), true, who);
+    assert.equal(reply.status, who === 'approver' ? 401 : 409, `${who}: ${reply.body.slice(-300)}`);
+    if (who === 'requester') assert.match(reply.body, /The staff member who made this request can no longer make it/);
+    assert.equal(await made(), 0, `${who}: nothing was created`);
+    assert.equal((await audit('ops.company.create')).filter((entry) => entry.outcome === 'success').length, 0, who);
+    assert.equal((await h.stores.ops.approvals.get(id))?.status, 'pending', 'the request is as it was: not approved');
+    await h.close();
+  }
+  // ...and FINISHING an interrupted request: the same check.
+  h = await harness();
+  const { admin, second } = await pair();
+  await staff('other@globalconnect.example', 'ops_admin');
+  const id = idOf((await admin.act('/ops/companies', form)).location);
+  await h.stores.ops.approvals.mutate(id, (current) => (current ? { ...current, status: 'applying', decidedBy: { id: second.id, email: second.email }, decidedAt: h.clock.now } : undefined));
+  const page = await second.browser.post(`/ops/approvals/${id}/resume`);
+  const restore = duringProviderCall(() => remove(admin.id));
+  const reply = await second.browser.post(`/ops/approvals/${id}/resume`, { _confirm: confirmTokenOf(page.body) as string, password: OPS_PASSWORD });
+  assert.equal(restore(), true);
+  assert.equal(reply.status, 409, reply.body.slice(-300));
+  assert.equal(await made(), 0);
+  assert.equal((await audit('ops.company.create')).filter((entry) => entry.outcome === 'success').length, 0);
+});
+
+test('staff authenticator reset: the last-admin rule is checked in the transaction that clears the account: two ops admins resetting each other at the same moment leave one who can still sign in', async () => {
+  h = await harness({ fourEyes: false });
+  const ada = await staff('ada@globalconnect.example', 'ops_admin');
+  const bo = await staff('bo@globalconnect.example', 'ops_admin');
+  const users = h.stores.ops.users;
+  const update = users.update.bind(users);
+  let armed = true;
+  users.update = (async (id: string, ...rest: unknown[]) => {
+    if (armed && id === bo.id) {
+      armed = false;
+      // Bo's reset of Ada lands first: Ada's account is cleared (she is no longer an ACTIVE ops admin).
+      await update(ada.id, (current) => ({ ...current, passwordHash: null, totpSecret: null, recoveryCodeHashes: [], activatedAt: null }));
+    }
+    return (update as (...args: unknown[]) => Promise<unknown>)(id, ...rest);
+  }) as typeof update;
+  const reply = await ada.act(`/ops/staff/${bo.id}/reset-authenticator`, { verification: 'Called back on the number on file and confirmed two recent actions' });
+  users.update = update;
+  assert.equal(armed, false, 'the other reset landed in the gap');
+  assert.equal(reply.status, 403, reply.body.slice(-300));
+  assert.match(reply.body, /This is the last active ops admin and cannot be removed/);
+  assert.deepEqual((await users.list()).filter((user) => user.role === 'ops_admin' && user.activatedAt !== null && !user.disabledAt).map((user) => user.email), [bo.email]);
+});
+
+twoPerson('review 12: finishing an interrupted request repeats nothing: the company’s admins are told of a new person exactly once (also when the interruption came before they were told), a re-enabled client gets one notice, and a disabled member of staff keeps the time they were disabled', async () => {
+  h = await harness();
+  await h.activate(AMIRA);
+  const { admin, second } = await pair();
+  const third = await staff('third@globalconnect.example', 'ops');
+  const realMutate = h.stores.ops.approvals.mutate.bind(h.stores.ops.approvals);
+  let crash = true;
+  h.stores.ops.approvals.mutate = (async (key: string, change: (current: unknown) => unknown, auditWith: unknown) =>
+    (realMutate as (...args: unknown[]) => Promise<unknown>)(
+      key,
+      (current: { status?: string } | null) => {
+        const next = change(current) as { status?: string } | null | undefined;
+        if (crash && current?.status === 'applying' && next?.status === 'approved') throw new Error('the process stopped here');
+        return next;
+      },
+      auditWith,
+    )) as typeof realMutate;
+  const interrupted = async (url: string, form: Record<string, string> = {}) => {
+    crash = true;
+    const id = idOf((await admin.act(url, form)).location);
+    assert.equal((await second.act(`/ops/approvals/${id}/approve`)).status, 500, url);
+    assert.equal((await h.stores.ops.approvals.get(id))?.status, 'applying');
+    crash = false;
+    return id;
+  };
+  const accessNotices = () => mailsTo(AMIRA).filter((message) => /gave a person access/.test(message.text)).length;
+  // 1. A new person in Amira's company: she was told before the interruption, and is not told again.
+  const created = await interrupted('/ops/users', { name: 'Chidi Eze', email: 'chidi@northfield.example', company1: 'co_northfield', role1: 'creator' });
+  assert.equal(accessNotices(), 1);
+  h.clock.advance(2 * 60_000);
+  assert.equal((await second.act(`/ops/approvals/${created}/resume`)).status, 303);
+  assert.equal(accessNotices(), 1, 'told once');
+  assert.equal((await inApp('usr_amira')).filter((body) => /Chidi Eze/.test(body)).length, 1);
+  // The look-up of "already recorded" is by the request's id, not among the latest so-many entries.
+  assert.deepEqual((await h.stores.audit.query({ action: 'ops.client.create', request: created })).map((entry) => [entry.action, entry.detail.request]), [['ops.client.create', created]]);
+  // 2. Interrupted BEFORE the admins were told (the person exists, nobody has heard): finishing it tells them, once.
+  const tell = h.notices.send.bind(h.notices);
+  let lose = true;
+  h.notices.send = (async (...args: Parameters<typeof tell>) => {
+    if (lose && args[2] === 'company_access_given') throw new Error('the process stopped before anybody was told');
+    return tell(...args);
+  }) as typeof tell;
+  const before = accessNotices();
+  const id = idOf((await admin.act('/ops/users', { name: 'Efua Mensah', email: 'efua@northfield.example', company1: 'co_northfield', role1: 'creator' })).location);
+  assert.equal((await second.act(`/ops/approvals/${id}/approve`)).status, 500);
+  assert.ok(await h.stores.directory.findUserByEmail('efua@northfield.example'));
+  assert.equal(accessNotices(), before);
+  lose = false;
+  assert.equal((await second.act(`/ops/approvals/${id}/resume`)).status, 303);
+  assert.equal(accessNotices(), before + 1, 'told when it was finished');
+  h.notices.send = tell;
+  // 3. A re-enabled client: one notice to them, one to the admin.
+  await h.stores.directory.updateUser('usr_dana', (user) => ({ ...user, disabledAt: h.clock.now }));
+  const enabled = await interrupted('/ops/users/usr_dana/enable');
+  h.clock.advance(2 * 60_000);
+  assert.equal((await second.act(`/ops/approvals/${enabled}/resume`)).status, 303);
+  assert.equal(mailsTo(DANA).filter((message) => /has been enabled again/.test(message.text)).length, 1);
+  assert.equal(mailsTo(AMIRA).filter((message) => /re-enabled the account of a person/.test(message.text)).length, 1);
+  // 4. A member of staff disabled by a request that was interrupted: finishing it later does not move the time.
+  const disabled = await interrupted(`/ops/staff/${third.id}/disable`);
+  const at = (await h.stores.ops.users.get(third.id))?.disabledAt;
+  assert.ok(at);
+  h.clock.advance(2 * 60_000);
+  assert.equal((await second.act(`/ops/approvals/${disabled}/resume`)).status, 303);
+  assert.equal((await h.stores.ops.users.get(third.id))?.disabledAt, at);
+  assert.equal((await audit('ops.staff.disable')).filter((entry) => entry.detail.request === disabled && entry.outcome === 'success').length, 1);
 });

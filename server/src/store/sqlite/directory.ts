@@ -263,6 +263,10 @@ export class SqlOpsDirectory implements OpsDirectory {
   async get(id: string): Promise<OpsUserRecord | null> {
     return this.read(this.accounts.byId(id));
   }
+  /** The same read, synchronously: for a check made inside a transaction that is already open. */
+  getNow(id: string): OpsUserRecord | null {
+    return this.read(this.accounts.byId(id));
+  }
   async save(user: OpsUserRecord, audit?: AuditWith<OpsUserRecord>): Promise<void> {
     this.db.tx(() => {
       this.accounts.write(user, user.role);

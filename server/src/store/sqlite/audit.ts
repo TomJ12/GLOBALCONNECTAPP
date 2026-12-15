@@ -310,6 +310,7 @@ export class SqlAuditLog implements AuditLog {
     if (filter.from !== undefined) (conditions.push('at >= ?'), params.push(filter.from));
     if (filter.to !== undefined) (conditions.push('at <= ?'), params.push(filter.to));
     if (filter.action) (conditions.push("action LIKE ? ESCAPE '\\'"), params.push(like(filter.action)));
+    if (filter.request) (conditions.push("json_extract(detail, '$.request') = ?"), params.push(filter.request));
     if (filter.actor) (conditions.push("lower(actor_label || ' ' || coalesce(actor_id, '')) LIKE ? ESCAPE '\\'"), params.push(like(filter.actor)));
     if (filter.target) (conditions.push("target_type IS NOT NULL AND lower(coalesce(target_label, '') || ' ' || coalesce(target_id, '')) LIKE ? ESCAPE '\\'"), params.push(like(filter.target)));
     const limit = filter.limit ?? 500;
@@ -321,6 +322,7 @@ export class SqlAuditLog implements AuditLog {
         (filter.from === undefined || entry.at >= filter.from) &&
         (filter.to === undefined || entry.at <= filter.to) &&
         (!filter.action || entry.action.includes(filter.action.trim().toLowerCase())) &&
+        (!filter.request || entry.detail.request === filter.request) &&
         has(entry.actor, filter.actor) &&
         has(entry.target, filter.target),
     );

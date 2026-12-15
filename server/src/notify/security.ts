@@ -27,6 +27,10 @@ const WINDOW_MS: Record<SecurityNotice, number> = {
   session_revoked: 5 * 60_000,
   company_access_given: 60_000,
   company_activation_sent: 60_000,
+  company_access_removed: 60_000,
+  company_role_changed: 60_000,
+  company_person_enabled: 60_000,
+  own_company_access: 60_000,
 };
 
 export interface NoticePerson {
