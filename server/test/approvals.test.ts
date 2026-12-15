@@ -555,20 +555,103 @@ for (const company of COMPANIES) {
     assert.equal((await audit('system.payment.send_outcome')).filter((entry) => entry.detail.outcome === 'sent').length, 3);
   });
 
-  test(on('a send the provider plainly refuses is final and is not retried'), async () => {
+  test(on('P1: a payee that vanishes after the last check and before the send: the payment is STOPPED at the send, the provider is never asked to make it, and the approver is told'), async () => {
     const { creator, approver, payee } = await team(company, {
-      // The payee vanishes at the provider after the last check and before the send.
+      // The payee vanishes at the provider after the approval's check and before the send.
       beforeSend: () => {
         providerPayee(company, payee).id = 'gone';
       },
     });
     const { id } = await create(company, creator, payee);
+    const calls = createCalls(company);
     const reply = await act(approver, id, 'approve');
-    assert.deepEqual([reply.status, reply.json], [200, { status: 'failed', approvalsRemaining: 0 }]);
-    assert.equal((await record(id)).status, 'failed');
+    // (It used to be sent by payee id and refused by the provider; an EDITED payee would have been paid at its new details.)
+    assert.deepEqual([reply.status, reply.json], [400, { error: { kind: 'validation', reason: 'payee_changed' } }]);
+    assert.equal(createCalls(company), calls, 'the provider was not asked to make the payment');
+    const stored = await record(id);
+    assert.deepEqual([stored.status, stored.note, stored.attempts?.map((item) => [item.outcome, item.reason])], ['payee_changed', 'payee removed', [['refused', 'payee_removed']]]);
     assert.deepEqual(await h.held.sweep({ all: true }), { expired: 0, settled: 0 });
     assert.equal(providerPayments(company).length, 0);
-    assert.equal((await audit('system.payment.send_outcome')).find((entry) => entry.detail.payment === id)?.outcome, 'failure');
+    const blocked = (await audit('system.payment.blocked')).find((entry) => entry.detail.payment === id);
+    assert.deepEqual([blocked?.detail.reason, blocked?.detail.at], ['payee_removed', 'send']);
+    await h.paymentNotes.scan();
+    assert.ok((await h.notifier.list(creator.id)).items.some((item) => /stopped/i.test(`${item.title} ${item.body}`)));
+  });
+
+  test(on('P1: a payee edited while an approved payment waits to be re-sent: the re-send does not pay the edited details; the payment is flagged, audited, shown as being checked, and fails when the checking window passes'), async () => {
+    const { creator, approver, payee } = await team(company);
+    const mock = mockOf(company);
+    const { id } = await create(company, creator, payee);
+    mock.paymentFault = 'no_answer';
+    assert.equal((await act(approver, id, 'approve')).json.status, 'unknown');
+    // Ten minutes later the payee's account number is different at the provider.
+    h.clock.advance(10 * 60_000);
+    const row = providerPayee(company, payee);
+    if (company.id === 'co_northfield') row.account_number = '99999999';
+    else row.accountIdentifier = '11111111';
+    const calls = createCalls(company);
+    await h.held.sweep();
+    assert.equal(createCalls(company), calls, 'the provider was not asked to pay the edited payee');
+    const stored = await record(id);
+    // Not sent, and not closed either: the first attempt was never answered and may still be made as approved.
+    assert.deepEqual([stored.status, typeof stored.unconfirmedSince, stored.refusal, stored.attempts?.map((item) => item.outcome)], ['sending', 'number', 'payee_changed', ['unknown', 'refused']]);
+    const blocked = (await audit('system.payment.blocked')).filter((entry) => entry.detail.payment === id);
+    assert.deepEqual(blocked.map((entry) => [entry.detail.reason, entry.detail.at]), [['payee_changed', 'send']]);
+    await h.paymentNotes.scan();
+    assert.ok((await h.notifier.list(creator.id)).items.some((item) => /being checked/i.test(`${item.title} ${item.body}`)));
+    for (let n = 0; n < 3; n += 1) {
+      h.clock.advance(60_000);
+      await h.held.sweep();
+    }
+    assert.equal(createCalls(company), calls);
+    h.clock.advance(h.config.paymentReconcileMs + 1000);
+    await h.held.sweep();
+    const final = await record(id);
+    assert.equal(final.status, 'failed');
+    assert.match(final.note ?? '', /^payee_changed; not found at the provider under its key/);
+    assert.equal(providerPayments(company).length, 0);
+  });
+
+  test(on('P2: three sweeps at the same moment ask the provider ONCE; and a refusal of the only attempt is checked against the provider by key before the payment is called failed'), async () => {
+    let crash = true;
+    const { creator, approver, payee } = await team(company, {
+      beforeSend: () => {
+        if (crash) throw new Error('the process died here');
+      },
+    });
+    const mock = mockOf(company);
+    const { id } = await create(company, creator, payee);
+    assert.equal((await act(approver, id, 'approve')).status, 500);
+    assert.deepEqual([(await record(id)).status, (await record(id)).attempts ?? []], ['sending', []]);
+    crash = false;
+    h.clock.advance(31_000);
+    const calls = createCalls(company);
+    // (It used to be that each of them asked: the check for "a send is under way" came before an await and the mark after it.)
+    await Promise.all([h.held.sweep(), h.held.sweep(), h.held.sweep()]);
+    assert.equal(createCalls(company), calls + 1);
+    assert.deepEqual([(await record(id)).status, providerPayments(company).length], ['sent', 1]);
+
+    // A REFUSAL that answers a request the provider has in fact carried out ("duplicate", say): the payment is at the
+    // provider under its key, so it is SENT, not failed.
+    const isCreate = (request: { method: string; path: string }) => request.method === 'POST' && (request.path === '/v2/payments/create' || request.path === '/v2/orders/payment');
+    const original = mock.request.bind(mock) as (request: any) => Promise<{ status: number; body: string }>;
+    // The same request made into one the provider plainly refuses (a negative amount), under a key of its own.
+    const refusedVariant = (request: any) => (request.path === '/v2/payments/create' ? { ...request, params: { ...request.params, amount: '-1', unique_request_id: 'refused-variant' } } : { ...request, body: { ...request.body, clientReference: 'refused-variant', payments: { ...request.body.payments, amount: -1 } } });
+    const second = await create(company, creator, payee);
+    (mock as any).request = async (request: any) => {
+      if (!isCreate(request)) return original(request);
+      await original(request);
+      return original(refusedVariant(request));
+    };
+    const reply = await act(approver, second.id, 'approve');
+    const stored = await record(second.id);
+    assert.deepEqual([stored.status, providerPayments(company).length, reply.json.status], ['sent', 2, 'processing'], JSON.stringify([reply.json, stored.attempts]));
+    // ...and a refusal of a request the provider did NOT carry out is still a failure, at once.
+    const third = await create(company, creator, payee);
+    (mock as any).request = async (request: any) => (isCreate(request) ? original(refusedVariant(request)) : original(request));
+    await act(approver, third.id, 'approve');
+    (mock as any).request = original;
+    assert.deepEqual([(await record(third.id)).status, providerPayments(company).length], ['failed', 2]);
   });
 
   test(on('not enough money at the last approval: refused, nothing recorded, nothing sent'), async () => {

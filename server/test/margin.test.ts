@@ -4,7 +4,7 @@ import { test } from 'node:test';
 
 import Big from 'big.js';
 
-import { canonicalTrade, checkMarginConfig, describeMargin, clientRate, clientTermsOf, directionOf, effectiveBps, indicativePair, indicativeRate, MarginError, marginBps, marginPercent, parseMarginPercent, rateDecimals, tierAmountOf, workedExample, type MarginConfig, type ProviderTerms } from '../src/rates/margin';
+import { canonicalTrade, checkMarginConfig, describeMargin, clientRate, clientTermsOf, directionOf, effectiveBps, indicativePair, indicativeRate, marginCautions, MarginError, marginBps, marginPercent, parseMarginPercent, rateDecimals, tierAmountOf, workedExample, type MarginConfig, type ProviderTerms } from '../src/rates/margin';
 
 const config = (extra: Partial<MarginConfig> = {}): MarginConfig => ({ defaultBps: 50, forwardBps: null, overrides: [], tiers: [], tierCurrency: 'GBP', ...extra });
 const sellGbp = (amount: string, rate = '1.2500'): ProviderTerms => ({ sellCurrency: 'GBP', buyCurrency: 'USD', sellAmount: amount, buyAmount: new Big(amount).times(rate).round(2, Big.roundDown).toFixed(2), fixedSide: 'sell', rateBase: 'GBP', rateQuote: 'USD', rate });
@@ -98,7 +98,7 @@ test('bounds: never negative, never absurd, high only when the request says so; 
   for (const bad of [config({ defaultBps: -1 }), config({ forwardBps: -5 }), config({ overrides: [{ pair: 'GBPUSD', direction: 'sell', bps: -1 }] }), config({ tiers: [{ fromAmount: '100', bps: -1 }] })]) {
     for (const allowHigh of [false, true]) assert.throws(() => checkMarginConfig(bad, allowHigh), /cannot be negative/);
   }
-  assert.throws(() => checkMarginConfig(config({ defaultBps: 301 }), false), /The default margin: 3\.01% is above the usual limit of 3\.00%[^]*allow a margin this high/);
+  assert.throws(() => checkMarginConfig(config({ defaultBps: 301 }), false), /The default margin: 3\.01% is at or above the usual limit of 3\.00%[^]*allow a margin this high/);
   assert.equal(checkMarginConfig(config({ defaultBps: 301 }), true).defaultBps, 301);
   assert.throws(() => checkMarginConfig(config({ defaultBps: 2001 }), true), /20\.01% is above the maximum of 20\.00%/);
   for (const value of [1.5, Number.NaN, '50' as unknown as number, Infinity]) assert.throws(() => checkMarginConfig(config({ defaultBps: value }), true), /must be a percentage in steps of 0\.01%/);
@@ -211,4 +211,34 @@ test('PERCENTAGES at the edges, basis points inside: what a person types becomes
   assert.deepEqual(['49.97', '80.00', '0.4'].map((bps) => marginPercent(bps)), ['0.50%', '0.80%', '0.00%'], 'the effective margin after rounding, to two places');
   // There and back for every whole basis point a margin can be.
   for (let bps = 0; bps <= 2000; bps += 1) assert.equal(parseMarginPercent(marginPercent(bps), 'x'), bps);
+});
+
+test('the usual limit is INCLUSIVE (3.00% needs the tick-box, 2.99% does not), and what to look at twice is said: one percent or more, five times either way, zero', () => {
+  const base: MarginConfig = { defaultBps: 50, forwardBps: null, overrides: [], tiers: [], tierCurrency: 'GBP' };
+  // The boundary.
+  assert.equal(checkMarginConfig({ ...base, defaultBps: 299 }, false).defaultBps, 299);
+  assert.throws(() => checkMarginConfig({ ...base, defaultBps: 300 }, false), /3\.00% is at or above the usual limit of 3\.00%/);
+  assert.equal(checkMarginConfig({ ...base, defaultBps: 300 }, true).defaultBps, 300);
+  assert.equal(checkMarginConfig({ ...base, defaultBps: 2000 }, true).defaultBps, 2000);
+  assert.throws(() => checkMarginConfig({ ...base, defaultBps: 2001 }, true), /above the maximum/);
+  // Nothing to say about an ordinary change.
+  assert.deepEqual(marginCautions(base, { ...base, defaultBps: 45 }), []);
+  assert.deepEqual(marginCautions(base, { ...base, defaultBps: 99 }), []);
+  // One percent or more ("1" typed by somebody thinking in basis points): said, with old and new side by side. Not repeated for a value that did not change.
+  assert.deepEqual(marginCautions(base, { ...base, defaultBps: 100 }), ['The default margin is 1.00%, which is one percent or more (now 1.00%, was 0.50%). Margins are typed as percentages: 0.50 is half of one percent. Check this is what you mean.']);
+  assert.deepEqual(marginCautions({ ...base, defaultBps: 150 }, { ...base, defaultBps: 150, forwardBps: 90 }), []);
+  // Five times or more, either way: 4.9 times is not said, 5 times is.
+  assert.deepEqual(marginCautions({ ...base, defaultBps: 10 }, { ...base, defaultBps: 49 }), []);
+  assert.deepEqual(marginCautions({ ...base, defaultBps: 10 }, { ...base, defaultBps: 50 }), ['The default margin changes to 5 times what it was: now 0.50%, was 0.10%.']);
+  assert.deepEqual(marginCautions(base, { ...base, defaultBps: 10 }), ['The default margin changes to 5 times LESS than it was: now 0.10%, was 0.50%.']);
+  assert.deepEqual(marginCautions(base, { ...base, defaultBps: 11 }), []);
+  // Each named value against what it was; a new override or tier against the default it replaces.
+  assert.deepEqual(marginCautions(base, { ...base, overrides: [{ pair: 'GBPUSD', direction: 'sell', bps: 250 }] }), [
+    'The margin for GBPUSD (sell) is 2.50%, which is one percent or more (now 2.50%, was 0.50%). Margins are typed as percentages: 0.50 is half of one percent. Check this is what you mean.',
+    'The margin for GBPUSD (sell) changes to 5 times what it was: now 2.50%, was 0.50%.',
+  ]);
+  // ZERO: the default, forwards, an override, a tier. And coming back from zero.
+  assert.deepEqual(marginCautions(base, { ...base, defaultBps: 0, forwardBps: 0, overrides: [{ pair: 'EURUSD', direction: 'both', bps: 0 }] }).map((line) => line.replace(/ \(now.*$/, '')), ['The default margin becomes ZERO', 'The margin for forward contracts becomes ZERO', 'The margin for EURUSD (both) becomes ZERO']);
+  assert.deepEqual(marginCautions(base, { ...base, tiers: [{ fromAmount: '50000', bps: 0 }] }), ['The margin from GBP 50000 becomes ZERO (now 0.00%, was 0.50%): Global Connect earns nothing on the conversions it applies to.']);
+  assert.deepEqual(marginCautions({ ...base, defaultBps: 0 }, { ...base, defaultBps: 40 }), ['The default margin was zero and becomes 0.40%.']);
 });

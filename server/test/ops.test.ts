@@ -2754,3 +2754,69 @@ singlePerson('single-person mode after a switch from two-person mode: a request 
   assert.deepEqual((await h.stores.ops.approvals.list()).map((item) => item.status).sort(), ['approved', 'rejected', 'rejected']);
   assert.doesNotMatch((await admin.browser.get('/ops/users')).body, /<a href="\/ops\/approvals">Approvals<\/a>/);
 });
+
+test('O2: a member of staff who is disabled and signed out while their confirmed action is being worked on does not get it carried out', async () => {
+  h = await harness();
+  const admin = await staff();
+  const bo = await staff('bo@globalconnect.example', 'ops');
+  await h.activate(AMIRA);
+  const shown = await bo.browser.post('/ops/users/usr_amira/disable');
+  // Bo presses Confirm. While the request is being worked on (here: as its confirmation is recorded, after every check
+  // made when it arrived), Bo is disabled and signed out, as a colleague or the break-glass command would do.
+  const confirmations = h.stores.ops.confirmations;
+  const mutate = confirmations.mutate.bind(confirmations);
+  confirmations.mutate = (async (...args: Parameters<typeof mutate>) => {
+    confirmations.mutate = mutate;
+    await h.stores.ops.users.update(bo.id, (current) => ({ ...current, disabledAt: h.clock.now }));
+    await h.opsAuth.revokeAllSessions(bo.id);
+    return mutate(...args);
+  }) as typeof mutate;
+  const reply = await bo.browser.post('/ops/users/usr_amira/disable', { _confirm: confirmTokenOf(shown.body) as string });
+  confirmations.mutate = mutate;
+  assert.equal(reply.status, 401, reply.body.slice(-300));
+  assert.match(reply.body, /Your session has ended\. Nothing was done/);
+  assert.equal((await h.stores.directory.getUser('usr_amira'))?.disabledAt ?? null, null, 'the action was not carried out');
+  assert.equal((await audit('ops.client.disable')).filter((entry) => entry.outcome === 'success').length, 0);
+  // The same when their ROLE is taken away meanwhile.
+  const second = await staff('second@globalconnect.example', 'ops_admin');
+  const page = await second.browser.post('/ops/users/usr_amira/disable');
+  confirmations.mutate = (async (...args: Parameters<typeof mutate>) => {
+    confirmations.mutate = mutate;
+    await h.stores.ops.users.update(second.id, (current) => ({ ...current, role: 'ops' }));
+    return mutate(...args);
+  }) as typeof mutate;
+  const demoted = await second.browser.post('/ops/users/usr_amira/disable', { _confirm: confirmTokenOf(page.body) as string });
+  confirmations.mutate = mutate;
+  assert.equal(demoted.status, 403);
+  assert.match(demoted.body, /Your role was changed while you were confirming this\. Nothing was done/);
+  assert.equal((await h.stores.directory.getUser('usr_amira'))?.disabledAt ?? null, null);
+  void admin;
+});
+
+test('O1: the last active ops admin is protected in the transaction that would remove them: a removal that passed its check while another admin was still there is refused if that admin has gone by the time it is written', async () => {
+  for (const how of ['disable', 'demote'] as const) {
+    h = await harness({ fourEyes: false });
+    const ada = await staff('ada@globalconnect.example', 'ops_admin');
+    const bo = await staff('bo@globalconnect.example', 'ops_admin');
+    // The only two ops admins remove each other at the same moment. Ada's request has passed every check (Bo's removal of
+    // her has not landed yet); it lands just before hers is written.
+    const users = h.stores.ops.users;
+    const update = users.update.bind(users);
+    let armed = true;
+    users.update = (async (id: string, change: Parameters<typeof update>[1]) => {
+      if (armed && id === bo.id) {
+        armed = false;
+        await update(ada.id, (current) => (how === 'disable' ? { ...current, disabledAt: h.clock.now } : { ...current, role: 'ops' }));
+      }
+      return update(id, change);
+    }) as typeof update;
+    const reply = await ada.act(how === 'disable' ? `/ops/staff/${bo.id}/disable` : `/ops/staff/${bo.id}/role`, how === 'disable' ? {} : { role: 'ops' });
+    users.update = update;
+    assert.equal(armed, false, 'the other removal landed in the gap');
+    assert.equal(reply.status, 403, `${how}: ${reply.body.slice(-300)}`);
+    assert.match(reply.body, /This is the last active ops admin and cannot be removed/);
+    const left = (await users.list()).filter((user) => user.role === 'ops_admin' && user.activatedAt !== null && !user.disabledAt).map((user) => user.email);
+    assert.deepEqual(left, [bo.email], `${how}: an active ops admin is always left`);
+    await h.close();
+  }
+});

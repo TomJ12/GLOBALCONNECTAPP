@@ -192,7 +192,7 @@ test('N2: staff sign-in has capacity of its own: a saturated client pool does no
 // --- N3 ---------------------------------------------------------------------------------------------
 
 test('N3: staff can only be at an allowed domain (checked when asked and when approved); approver sees the pair\'s history; a client\'s email domain is compared with the company\'s', async () => {
-  h = await harness();
+  h = await harness({ fourEyes: true });
   const admin = await staff('admin@globalconnect.example', 'ops_admin');
   const boss = await staff('boss@globalconnect.example', 'ops_admin');
   assert.deepEqual(h.config.staffEmailDomains, ['globalconnect.example']);
@@ -242,7 +242,7 @@ test('N3: staff can only be at an allowed domain (checked when asked and when ap
 // --- N4 ---------------------------------------------------------------------------------------------
 
 test('N4: break-glass. With exactly two staff neither can act on the other; the operator command can, with a reason, and it is audited', async () => {
-  h = await harness();
+  h = await harness({ fourEyes: true });
   const admin = await staff('admin@globalconnect.example', 'ops_admin');
   const other = await staff('other@globalconnect.example', 'ops_admin');
   // The deadlock: admin asks for other to be disabled; the only other staff member is the target.
@@ -328,7 +328,7 @@ test('N5: guesses from many addresses do not lock the owner out where they have 
 
 test('N5: a locked-out staff member can be unlocked from the console, with a second ops admin', async () => {
   // A long lock, so that it cannot simply run out while the clock moves on for the staff members' fresh codes.
-  h = await harness({ lockoutBaseMs: 30 * 60_000 });
+  h = await harness({ fourEyes: true, lockoutBaseMs: 30 * 60_000 });
   const admin = await staff('admin@globalconnect.example', 'ops_admin');
   const boss = await staff('boss@globalconnect.example', 'ops_admin');
   const victim = await staff('victim@globalconnect.example', 'ops');
@@ -386,7 +386,7 @@ test('N6: the pre-login anchor is signed, not stored: any number of sign-in page
 // --- N7 ---------------------------------------------------------------------------------------------
 
 test('N7: company names are unique whatever the case or spacing; a rename needs a second person; requests show the company id and a recent old name', async () => {
-  h = await harness();
+  h = await harness({ fourEyes: true });
   const admin = await staff('admin@globalconnect.example', 'ops_admin');
   const boss = await staff('boss@globalconnect.example', 'ops_admin');
   const olu = await staff('olu@globalconnect.example', 'ops');
@@ -600,7 +600,7 @@ test('N9: the adapter cache is keyed by the mapping, and a step-up permission is
 });
 
 test('N9: if the activation email cannot be sent, the approval is not held up or lost: the message waits in the outbox and is sent once when the mail server is back', async () => {
-  h = await harness();
+  h = await harness({ fourEyes: true });
   await h.activate(AMIRA);
   const admin = await staff('admin@globalconnect.example', 'ops_admin');
   const boss = await staff('boss@globalconnect.example', 'ops_admin');
@@ -670,7 +670,7 @@ test('survivor: a password is counted BEFORE it is checked: forty simultaneous g
 
 test('survivor: a request is decided once and only while it is pending and unexpired, even when decisions race or time passes mid-request', async () => {
   let expireDuring: string | null = null;
-  h = await harness({}, undefined, {
+  h = await harness({ fourEyes: true }, undefined, {
     storeLatency: true,
     // "Time passes mid-request": the clock jumps a day at the moment the confirmation is being marked as used.
     storeHook: (operation) => {
@@ -690,7 +690,7 @@ test('survivor: a request is decided once and only while it is pending and unexp
   /** Both have the confirmation page open; `go` presses Confirm. */
   const ready = async (who: typeof one, url: string) => {
     const token = confirmTokenOf((await who.browser.post(url)).body) as string;
-    return () => who.browser.post(url, { _confirm: token });
+    return () => who.browser.post(url, { _confirm: token, password: OPS_PASSWORD });
   };
   const [first, second] = [await ready(one, `/ops/approvals/${raced}/approve`), await ready(two, `/ops/approvals/${raced}/approve`)];
   const [a, b] = await Promise.all([first(), second()]);
@@ -711,13 +711,14 @@ test('survivor: a request is decided once and only while it is pending and unexp
   const press = await ready(one, `/ops/approvals/${late}/approve`);
   expireDuring = 'mutate';
   const reply = await press();
-  assert.equal(reply.status, 409);
+  // (Refused as run out, or, since a day has gone by on the clock, because the approver's own session has ended: the actor is read again just before anything is done.)
+  assert.ok([401, 409].includes(reply.status), String(reply.status));
   assert.equal(h.outbox.sent.length, sent);
   assert.notEqual((await h.stores.ops.approvals.get(late))?.status, 'approved');
 });
 
 test('survivor: a company change is checked again when it is approved, not only when it was asked for', async () => {
-  h = await harness();
+  h = await harness({ fourEyes: true });
   const admin = await staff('admin@globalconnect.example', 'ops_admin');
   const boss = await staff('boss@globalconnect.example', 'ops_admin');
   // Two requests for the same free account, both fine when made.

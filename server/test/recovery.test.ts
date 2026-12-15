@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { afterEach, test } from 'node:test';
 
 import { agentFamily, PASSWORD_RESET_TTL_MS, RESET_SEND_WITHIN_MS } from '../src/auth/service';
+import { Lockout } from '../src/auth/lockout';
 import { RESET_LIMITS } from '../src/auth/resetLedger';
 import { networkOf } from '../src/net';
 import { loadConfig } from '../src/config';
@@ -614,4 +615,65 @@ test('“this was not me”: the warning before an authenticator reset carries a
   assert.equal((await resetOf(later.id)).status, 'done');
   // The token and the link are in no audit entry and no log line.
   assert.doesNotMatch(JSON.stringify(await h.stores.audit.query({ limit: 10_000 })) + h.logs.join('\n'), new RegExp(signature));
+});
+
+test('one reset link completed 10 times at once with 10 valid recovery codes: ONE takes effect, and the nine turned away have spent nothing', async () => {
+  h = await harness({}, undefined, { storeLatency: true });
+  const amira = await h.activate(AMIRA);
+  await request(AMIRA);
+  const link = resetCodeOf(AMIRA);
+  const passwords = Array.from({ length: 10 }, (_, index) => `ten at once password ${index} quail`);
+  const replies = await Promise.all(passwords.map((password, index) => complete(link, amira.recoveryCodes[index] as string, password, 'recovery')));
+  const won = replies.map((reply, index) => (reply.status === 200 ? index : -1)).filter((index) => index >= 0);
+  // (It used to be that NOBODY's reset took effect, the link was withdrawn, and the recovery codes of those let through were gone.)
+  assert.equal(won.length, 1, JSON.stringify(replies.map((reply) => [reply.status, reasonOf(reply)])));
+  assert.ok(replies.every((reply, index) => index === won[0] || reasonOf(reply) === 'reset_invalid'), JSON.stringify(replies.map((reply) => [reply.status, reasonOf(reply)])));
+  // Exactly ONE recovery code was spent: the winner's.
+  assert.equal((await userOf('usr_amira')).recoveryCodeHashes.length, 9);
+  await h.stores.auth.attempts.deleteWhere(() => true);
+  assert.equal((await h.login(AMIRA, amira.secret, passwords[won[0] as number])).status, 200);
+  // A WRONG code still counts against the link (five withdraw it); the link goes back after each.
+  h.clock.advance(61 * 60_000);
+  await request(AMIRA);
+  const next = resetCodeOf(AMIRA);
+  for (let n = 0; n < 4; n += 1) assert.equal(reasonOf(await complete(next, '000000')), 'invalid_code', String(n));
+  assert.equal((await h.call('POST', '/v1/auth/password-reset/start', { body: { resetCode: next } })).status, 200, 'still there after four');
+});
+
+test('A1, the lockout counter: forgiving one attempt (a correct code used twice) takes back ITS count only; what others counted meanwhile, and a lock they started, stay', async () => {
+  h = await harness();
+  const lockout = new Lockout(h.stores.auth.attempts, h.config, () => h.clock.now);
+  const counted = async (subject: string) => (await h.stores.auth.attempts.list()).filter((item) => item.subject === subject).map((item) => [item.failures, item.lockedUntil > 0, item.locks]);
+  // An already-used code arrives (counted, to be forgiven); two wrong guesses are counted while it is being looked at.
+  const reused = await lockout.begin('code', 'user:x', '198.51.100.1', true);
+  await lockout.begin('code', 'user:x', '198.51.100.1', true);
+  await lockout.begin('code', 'user:x', '198.51.100.1', true);
+  await lockout.forgive(reused);
+  assert.deepEqual(await counted('user:x'), [[2, false, 0]], 'the two guesses are still counted (they used to be wiped: the counter was put back to what it was before)');
+  // Another used code; this time the guesses counted meanwhile reach the threshold and LOCK. Forgiving does not lift that lock.
+  const again = await lockout.begin('code', 'user:x', '198.51.100.1', true);
+  for (let n = 3; n < h.config.lockoutThreshold; n += 1) await lockout.begin('code', 'user:x', '198.51.100.1', true);
+  assert.deepEqual(await counted('user:x'), [[h.config.lockoutThreshold, true, 1]]);
+  await lockout.forgive(again);
+  assert.deepEqual(await counted('user:x'), [[h.config.lockoutThreshold, true, 1]]);
+  await assert.rejects(lockout.begin('code', 'user:x', '198.51.100.1', true));
+  // The same for STEP-UP codes. And a used code that ITSELF tips the count over: its own lock is undone, and its own count.
+  for (let n = 1; n < h.config.lockoutThreshold; n += 1) await lockout.begin('stepup', 'user:y', '198.51.100.1', true);
+  const tipping = await lockout.begin('stepup', 'user:y', '198.51.100.1', true);
+  assert.equal(tipping.locked, true);
+  await lockout.forgive(tipping);
+  assert.deepEqual(await counted('user:y'), [[h.config.lockoutThreshold - 1, false, 0]]);
+  // Through the server: a used step-up code sent with wrong ones does not wipe them.
+  const amira = await h.activate(AMIRA);
+  const token = (await h.login(AMIRA, amira.secret)).json.token as string;
+  const stepUp = (code: string) => h.call('POST', '/v1/step-up', { token, body: { action: 'payment.create', payload: { n: 1 }, code } });
+  const used = h.freshCode(amira.secret);
+  assert.equal((await stepUp(used)).status, 200);
+  let wrong = 0;
+  for (let n = 0; n < 12; n += 1) {
+    const reply = n % 3 === 0 ? await stepUp(used) : await stepUp('000000');
+    if (reasonOf(reply) === 'invalid_code') wrong += 1;
+  }
+  assert.ok(wrong <= h.config.lockoutThreshold, `${wrong} wrong step-up codes were checked; the lockout allows ${h.config.lockoutThreshold}`);
+  assert.equal((await stepUp('000000')).status, 429);
 });
