@@ -123,9 +123,16 @@ const statusOf = (error: unknown): number => (error instanceof OpsError ? error.
 /** A staff member may not remove their own access, and the last active ops admin may not be removed. */
 export async function assertStaffRemovalAllowed(stores: Stores, actorId: string, target: OpsUserRecord): Promise<void> {
   if (actorId === target.id) throw new OpsError('You cannot do this to your own account.', 403, 'self');
-  if (target.role !== 'ops_admin') return;
-  const others = (await stores.ops.users.list()).filter((user) => user.id !== target.id && user.role === 'ops_admin' && isActiveStaff(user));
-  if (others.length === 0) throw new OpsError('This is the last active ops admin and cannot be removed.', 403, 'last_admin');
+  assertAnotherAdmin(target, await stores.ops.users.list());
+}
+/**
+ * The last active ops admin may not be demoted or disabled. Given the staff AS READ IN THE TRANSACTION THAT MAKES
+ * THE CHANGE (OpsDirectory.update's `everyone`), this is the check that counts: two admins removing each other
+ * at the same moment cannot both pass it.
+ */
+export function assertAnotherAdmin(target: OpsUserRecord, everyone: OpsUserRecord[]): void {
+  if (target.role !== 'ops_admin' || !isActiveStaff(target)) return;
+  if (!everyone.some((user) => user.id !== target.id && user.role === 'ops_admin' && isActiveStaff(user))) throw new OpsError('This is the last active ops admin and cannot be removed.', 403, 'last_admin');
 }
 
 type Form = Record<string, string>;
@@ -455,6 +462,12 @@ export async function registerOps(app: FastifyInstance, deps: OpsDeps): Promise<
                   return first ? { expiresAt: Number(expires) } : undefined;
                 });
                 if (!first) throw new ConfirmNeeded(confirmation, 'That confirmation has already been used. Nothing more was done. If you mean to do this again, confirm again.');
+                // WHO IS ACTING is read AGAIN, as the last thing before the action is carried out. The password check
+                // above takes real time; a member of staff who was disabled, signed out or demoted meanwhile (by a
+                // colleague, or by break-glass because the account is compromised) does not get the action done.
+                const still = await sessionOf(request);
+                if (!still || still.user.id !== ctx.user.id || still.session.id !== ctx.session.id || !isActiveStaff(still.user)) throw new OpsError('Your session has ended. Nothing was done. Sign in again.', 401, 'session_ended');
+                if (still.user.role !== ctx.user.role) throw new OpsError('Your role was changed while you were confirming this. Nothing was done. Reload the page and try again.', 403, 'role_changed');
                 confirmed = true;
               },
             });
@@ -2108,7 +2121,11 @@ ${
           return { role };
         },
         async (user, params) => {
-          await stores.ops.users.update(user.id, (current) => ({ ...current, role: params.role as OpsRole }));
+          // The check and the change in ONE transaction.
+          await stores.ops.users.update(user.id, (current, everyone) => {
+            if (params.role !== 'ops_admin') assertAnotherAdmin(current, everyone());
+            return { ...current, role: params.role as OpsRole };
+          });
           return { role: params.role ?? '' };
         },
       );
@@ -2121,7 +2138,11 @@ ${
           return {};
         },
         async (user, _params, { requester, source }) => {
-          await stores.ops.users.update(user.id, (current) => ({ ...current, disabledAt: now() }));
+          // The check and the change in ONE transaction.
+          await stores.ops.users.update(user.id, (current, everyone) => {
+            assertAnotherAdmin(current, everyone());
+            return { ...current, disabledAt: now() };
+          });
           await stores.ops.activations.deleteWhere({ userId: user.id });
           const total = await opsAuth.revokeAllSessions(user.id);
           await append(opsParty(requester), 'ops.session_revoked', 'success', opsParty(user), source, { sessions: String(total), why: 'staff disabled' });

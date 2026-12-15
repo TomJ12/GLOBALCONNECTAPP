@@ -422,7 +422,7 @@ export class HeldPayments {
     if (!record) throw new ApiError('not_found');
     // An unfinished send is settled before anything else is considered. By looking it up under its key: the
     // provider is only ASKED AGAIN when the last attempt is old enough to have been given up, and none is under way.
-    if (record.status === 'sending') record = await this.settle(record, '', { lookupOnly: this.inFlight.has(record.id) || this.deps.now() - lastAttemptAt(record) < SEND_GRACE_MS });
+    if (record.status === 'sending') record = await this.settle(record, '', { minAgeMs: SEND_GRACE_MS });
     if (record.status === 'awaiting_approval' && record.expiresAt <= this.deps.now()) {
       await this.expireDue(actor.company.id);
       throw new ApiError('validation', { reason: 'payment_expired' });
@@ -511,7 +511,10 @@ export class HeldPayments {
       throw refusal ?? new ApiError('not_found');
     }
     if (saved.status !== 'sending') return { status: 'awaiting_approval', approvalsRemaining: Math.max(1, required - saved.approvals.length) };
-    return this.resultOf(await this.send(saved, source), company);
+    const sent = await this.send(saved, source, false);
+    // Stopped at the send because the payee is no longer what was approved: the approver is told so, as they are when the approval's own check finds it.
+    if (sent.status === 'payee_changed') throw new ApiError('validation', { reason: 'payee_changed' });
+    return this.resultOf(sent, company);
   }
 
   private resultOf(record: HeldPaymentRecord, company: CompanyRecord | null): ApprovalResult {
@@ -586,15 +589,71 @@ export class HeldPayments {
    * shown as "outcome being checked", and from then on is only LOOKED UP by
    * its key (`settle`), never asked for again.
    */
-  private async send(record: HeldPaymentRecord, source: string): Promise<HeldPaymentRecord> {
+  private async send(record: HeldPaymentRecord, source: string, claimed: boolean): Promise<HeldPaymentRecord> {
+    // CLAIMED BEFORE ANYTHING IS AWAITED: of two callers that arrive together, one sends and the other finds it
+    // under way. (`claimed`: the caller, `settle`, already holds the claim.)
+    if (!claimed) {
+      if (this.inFlight.has(record.id)) return record;
+      this.inFlight.add(record.id);
+    }
+    try {
+      return await this.sendClaimed(record, source);
+    } finally {
+      if (!claimed) this.inFlight.delete(record.id);
+    }
+  }
+
+  /**
+   * The payee is not what was approved (or is gone), found at the moment of sending. NOTHING IS SENT. If no
+   * earlier attempt could have reached the provider the payment is stopped (`payee_changed`: shown as stopped,
+   * its creator told, to be created afresh and approved afresh). If an earlier attempt went unanswered it may
+   * still be made at the details that were approved, so the payment is not closed: it is only looked up by its
+   * key from now on, shown as "being checked", and called failed when the reconciliation window passes without it.
+   */
+  private async blockAtSend(started: HeldPaymentRecord, source: string, payee: { fields: Record<string, string> } | null): Promise<HeldPaymentRecord> {
+    const at = this.deps.now();
+    const reason = payee === null ? 'payee_removed' : 'payee_changed';
+    const note = payee === null ? 'payee removed' : 'payee details changed';
+    const fields: Record<string, string> = payee === null ? {} : { fields: this.changedFields(started, payee.fields) };
+    const earlier = (started.attempts ?? []).slice(0, -1);
+    let company: CompanyRecord | null = null;
+    const saved = await this.deps.stores.payments.update(
+      started.id,
+      [],
+      (current, context) => {
+        company = context.company;
+        if (current.status !== 'sending') return null;
+        const attempts = closeAttempt(current.attempts, 'refused', reason);
+        return earlier.length === 0
+          ? { ...current, status: 'payee_changed', statusAt: at, note, attempts, unconfirmedSince: null }
+          : { ...current, attempts, unconfirmedSince: current.unconfirmedSince ?? at, refusal: reason };
+      },
+      (stored) => [
+        this.entry('system.payment.blocked', 'success', SYSTEM, source, stored, company, { reason, at: 'send', ...fields, ...(earlier.length > 0 ? { note: 'not sent again; an earlier attempt was never answered and may still be made as approved: being checked by key' } : {}) }),
+      ],
+    );
+    return saved ?? (await this.deps.stores.payments.get(started.id)) ?? started;
+  }
+
+  private async sendClaimed(record: HeldPaymentRecord, source: string): Promise<HeldPaymentRecord> {
     const target = await this.sendTarget(record);
     const sendKey = record.sendKey;
-    if (!target || !sendKey || record.status !== 'sending' || record.unconfirmedSince || this.inFlight.has(record.id)) return record;
+    if (!target || !sendKey || record.status !== 'sending' || record.unconfirmedSince) return record;
     await this.deps.beforeSend?.(record);
     const at = this.deps.now();
     const started = await this.deps.stores.payments.update(record.id, [], (current) => (current.status === 'sending' && !current.unconfirmedSince ? { ...current, attempts: [...(current.attempts ?? []).slice(-(ATTEMPTS_KEPT - 1)), { at, outcome: 'started' }] } : null));
     if (!started) return (await this.deps.stores.payments.get(record.id)) ?? record;
-    this.inFlight.add(record.id);
+    // THE PAYEE IS LOOKED AT AGAIN, as the last thing before the provider is asked to pay, on the first send and on
+    // every later one: what is paid is the payee the approvers approved (its digest), not whatever the payee's id
+    // points at by now. (The provider pays by payee id, so the moment between this look and its own cannot be closed here.)
+    let payee: Awaited<ReturnType<HeldPayments['digest']>>;
+    try {
+      payee = await this.digest(target, record.payee.id);
+    } catch {
+      // Could not look: nothing is sent, and nothing was attempted. It is looked at again later.
+      return (await this.deps.stores.payments.update(record.id, [], (current) => (current.status === 'sending' && current.attempts?.at(-1)?.outcome === 'started' ? { ...current, attempts: current.attempts.slice(0, -1) } : null))) ?? record;
+    }
+    if ((payee?.digest ?? null) !== record.payeeDigest) return this.blockAtSend(started, source, payee);
     try {
       const payment = await this.deps.withProvider(target, (provider) =>
         provider.createPayment({ beneficiaryId: record.payee.id, amount: record.amount, currency: record.currency as Payment['currency'], reference: record.reference, reason: record.reason, idempotencyKey: sendKey }),
@@ -604,8 +663,20 @@ export class HeldPayments {
       const kind = isProviderError(error) ? error.kind : 'error';
       const earlier = (started.attempts ?? []).slice(0, -1);
       if (isProviderError(error) && REFUSALS.includes(error.kind)) {
-        // A plain refusal (not enough money, details not accepted) of the first and only attempt: the provider did not make the payment.
-        if (earlier.length === 0) return await this.finish(started, 'failed', source, null, kind);
+        // A plain refusal (not enough money, details not accepted) of the first and only attempt. Before that is
+        // taken as "the provider did not make the payment", the provider is asked for it by its key: a refusal
+        // such as "duplicate" may be the answer to a request it has in fact carried out.
+        if (earlier.length === 0) {
+          let made: Payment | null | undefined;
+          try {
+            made = await this.deps.withProvider(target, (provider) => provider.findPaymentByIdempotencyKey(sendKey));
+          } catch {
+            made = undefined;
+          }
+          if (made) return await this.finish(started, 'sent', source, made, null);
+          if (made === null) return await this.finish(started, 'failed', source, null, kind);
+          // (Could not look: not called failed on a refusal alone. Unconfirmed, as below.)
+        }
         // Refused NOW, but an earlier attempt was never answered. Not failed: outcome being checked.
         let company: CompanyRecord | null = null;
         const held = await this.deps.stores.payments.update(
@@ -631,11 +702,9 @@ export class HeldPayments {
         (stored) => this.entry('system.payment.send_outcome', 'failure', SYSTEM, source, stored, company, { outcome: 'unknown', reason: kind, attempts: String(stored.attempts?.length ?? 0) }),
       );
       return unknown ?? started;
-    } finally {
-      this.inFlight.delete(record.id);
     }
   }
-  /** Payments this process is asking the provider to make at this moment. */
+  /** Payments this process is settling or asking the provider to make at this moment. Claimed synchronously, before any await. */
   private readonly inFlight = new Set<string>();
 
   /**
@@ -645,24 +714,35 @@ export class HeldPayments {
    * only then called failed; any other is asked for again with the SAME key,
    * on the SAME account, unless the caller may only look (`lookupOnly`).
    */
-  async settle(record: HeldPaymentRecord, source: string, options: { lookupOnly?: boolean } = {}): Promise<HeldPaymentRecord> {
-    const target = await this.sendTarget(record);
-    const sendKey = record.sendKey;
-    if (!target || !sendKey || record.status !== 'sending') return record;
-    let found: Payment | null;
+  async settle(given: HeldPaymentRecord, source: string, options: { lookupOnly?: boolean; minAgeMs?: number } = {}): Promise<HeldPaymentRecord> {
+    // The claim is taken HERE, before the first await: two settles of one payment that start together cannot both
+    // go on to ask the provider to make it. The one without the claim only looks.
+    const mine = !options.lookupOnly && !this.inFlight.has(given.id);
+    if (mine) this.inFlight.add(given.id);
     try {
-      found = await this.deps.withProvider(target, (provider) => provider.findPaymentByIdempotencyKey(sendKey));
-    } catch {
-      return record; // Could not ask. It stays as it is and will be looked at again.
+      // What the caller read may be old by now (another settle may have finished in between): read again.
+      const record = mine ? ((await this.deps.stores.payments.get(given.id)) ?? given) : given;
+      const target = await this.sendTarget(record);
+      const sendKey = record.sendKey;
+      if (!target || !sendKey || record.status !== 'sending') return record;
+      let found: Payment | null;
+      try {
+        found = await this.deps.withProvider(target, (provider) => provider.findPaymentByIdempotencyKey(sendKey));
+      } catch {
+        return record; // Could not ask. It stays as it is and will be looked at again.
+      }
+      if (found) return await this.finish(record, 'sent', source, found, null);
+      if (record.unconfirmedSince) {
+        const waited = this.deps.now() - record.unconfirmedSince;
+        if (waited < this.deps.config.paymentReconcileMs) return record;
+        return await this.finish(record, 'failed', source, null, `${record.refusal ?? 'refused'}; not found at the provider under its key in ${Math.round(waited / 3_600_000)} hours of checking`);
+      }
+      // Asked for again only by the holder of the claim, and only when the last attempt is old enough to have been given up.
+      if (!mine || this.deps.now() - lastAttemptAt(record) < (options.minAgeMs ?? 0)) return record;
+      return await this.send(record, source, true);
+    } finally {
+      if (mine) this.inFlight.delete(given.id);
     }
-    if (found) return this.finish(record, 'sent', source, found, null);
-    if (record.unconfirmedSince) {
-      const waited = this.deps.now() - record.unconfirmedSince;
-      if (waited < this.deps.config.paymentReconcileMs) return record;
-      return this.finish(record, 'failed', source, null, `${record.refusal ?? 'refused'}; not found at the provider under its key in ${Math.round(waited / 3_600_000)} hours of checking`);
-    }
-    if (options.lookupOnly || this.inFlight.has(record.id)) return record;
-    return this.send(record, source);
   }
 
   /**
@@ -676,8 +756,7 @@ export class HeldPayments {
     let settled = 0;
     for (const record of await this.deps.stores.payments.list({ status: 'sending' })) {
       if (this.inFlight.has(record.id)) continue;
-      if (!options.all && this.deps.now() - lastAttemptAt(record) < SEND_GRACE_MS) continue;
-      if ((await this.settle(record, '')).status !== 'sending') settled += 1;
+      if ((await this.settle(record, '', { minAgeMs: options.all ? 0 : SEND_GRACE_MS })).status !== 'sending') settled += 1;
     }
     return { expired, settled };
   }

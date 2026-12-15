@@ -276,8 +276,12 @@ export interface OpsDirectory {
   findByEmail(email: string): Promise<OpsUserRecord | null>;
   get(id: string): Promise<OpsUserRecord | null>;
   save(user: OpsUserRecord): Promise<void>;
-  /** Atomic read-modify-write; see Directory.updateUser. */
-  update(id: string, change: (user: OpsUserRecord) => OpsUserRecord | null): Promise<OpsUserRecord | null>;
+  /**
+   * Atomic read-modify-write; see Directory.updateUser. `everyone` reads ALL staff inside the same transaction: a
+   * rule about the staff as a whole ("there must be another active ops admin") is checked there and nowhere else,
+   * so two changes at once cannot both pass it. Throwing from `change` changes nothing.
+   */
+  update(id: string, change: (user: OpsUserRecord, everyone: () => OpsUserRecord[]) => OpsUserRecord | null): Promise<OpsUserRecord | null>;
   list(): Promise<OpsUserRecord[]>;
 }
 

@@ -555,20 +555,23 @@ export class AuthService {
   async passwordResetComplete(resetCode: string, code: string, method: CodeMethod, password: string, source = ''): Promise<void> {
     const { key, user } = await this.passwordReset(resetCode);
     if (passwordProblem(password) !== null) throw new ApiError('validation', { reason: 'weak_password', fields: ['password'] });
+    // THE LINK IS TAKEN FIRST, by one request, BEFORE any second factor is looked at. Of several completions that
+    // arrive together one holds the link and the others are turned away here, having spent nothing: no recovery
+    // code is used up, and no attempt is counted, by a request that could never have taken effect.
+    const taken = await this.stores.auth.passwordResets.take(key);
+    if (!taken || taken.userId !== user.id || taken.expiresAt <= this.now()) throw new ApiError('validation', { reason: 'reset_invalid' });
     let verified: UserRecord;
     try {
       verified = method === 'totp' ? await this.verifyUserTotp(user, code, 'code', source) : await this.verifyRecoveryCode(user, code, source);
     } catch (error) {
-      if (reasonOf(error) !== 'code_reused') {
-        await this.stores.auth.passwordResets.mutate(key, (current) => (current === null ? undefined : current.attempts + 1 >= MAX_CHALLENGE_ATTEMPTS ? null : { ...current, attempts: current.attempts + 1 }));
-      }
+      // The factor was not accepted: the link goes back. Only a WRONG code counts against it (five withdraw it);
+      // a code already used, or a request turned away because sign-in is locked, does not.
+      const counts = reasonOf(error) === 'invalid_code';
+      if (!counts || taken.attempts + 1 < MAX_CHALLENGE_ATTEMPTS) await this.stores.auth.passwordResets.put(key, { ...taken, attempts: taken.attempts + (counts ? 1 : 0) });
       await this.record('client.password_reset', 'failure', partyOf(user), source, { stage: 'code', method, reason: reasonOf(error) });
       throw error;
     }
     const passwordHash = await hashPassword(password);
-    // One request takes the link, and only while it is still the one that was checked.
-    const taken = await this.stores.auth.passwordResets.take(key);
-    if (!taken || taken.userId !== user.id || taken.expiresAt <= this.now()) throw new ApiError('validation', { reason: 'reset_invalid' });
     // ONLY the password. The authenticator key and the recovery codes are not this function's to change.
     const saved = await this.stores.directory.updateUser(user.id, (current) => (current.activatedAt === null || current.disabledAt || current.totpSecret !== verified.totpSecret ? null : { ...current, passwordHash }));
     if (!saved) throw new ApiError('validation', { reason: 'reset_invalid' });

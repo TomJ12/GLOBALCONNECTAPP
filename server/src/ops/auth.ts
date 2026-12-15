@@ -365,19 +365,19 @@ export class OpsAuthService {
   async passwordResetComplete(resetCode: string, code: string, method: 'totp' | 'recovery', password: string, source: string): Promise<void> {
     const { key, user } = await this.passwordReset(resetCode);
     if (passwordProblem(password) !== null) throw new ApiError('validation', { reason: 'weak_password', fields: ['password'] });
+    // The link is taken FIRST, by one request, before any second factor is looked at (as for clients: auth/service.ts).
+    const taken = await this.ops.passwordResets.take(key);
+    if (!taken || taken.userId !== user.id || taken.expiresAt <= this.now()) throw new ApiError('validation', { reason: 'reset_invalid' });
     let verified: OpsUserRecord;
     try {
       verified = method === 'totp' ? await this.verifyTotp(user, code, 'code', source) : await this.verifyRecoveryCode(user, code, source);
     } catch (error) {
-      if (reasonOf(error) !== 'code_reused') {
-        await this.ops.passwordResets.mutate(key, (current) => (current === null ? undefined : current.attempts + 1 >= MAX_CHALLENGE_ATTEMPTS ? null : { ...current, attempts: current.attempts + 1 }));
-      }
+      const counts = reasonOf(error) === 'invalid_code';
+      if (!counts || taken.attempts + 1 < MAX_CHALLENGE_ATTEMPTS) await this.ops.passwordResets.put(key, { ...taken, attempts: taken.attempts + (counts ? 1 : 0) });
       await this.log('ops.password_reset', 'failure', opsParty(user), source, { stage: 'code', method, reason: reasonOf(error) });
       throw error;
     }
     const passwordHash = await hashPassword(password, 'staff');
-    const taken = await this.ops.passwordResets.take(key);
-    if (!taken || taken.userId !== user.id || taken.expiresAt <= this.now()) throw new ApiError('validation', { reason: 'reset_invalid' });
     // ONLY the password: the authenticator key and recovery codes are not touched.
     const saved = await this.ops.users.update(user.id, (current) => (isActiveStaff(current) && current.totpSecret === verified.totpSecret ? { ...current, passwordHash } : null));
     if (!saved) throw new ApiError('validation', { reason: 'reset_invalid' });

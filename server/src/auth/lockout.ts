@@ -38,8 +38,8 @@ export interface Attempt {
   keys: string[];
   /** True when this attempt reached a threshold and started a lock. */
   locked: boolean;
-  /** What each counter was before this attempt, for `forgive`. */
-  before: (AttemptRecord | null)[];
+  /** What THIS attempt wrote to each counter, for `forgive`: it takes back its own count, and its own lock only if nothing was counted since. */
+  wrote: (AttemptRecord | null)[];
 }
 
 export class Lockout {
@@ -57,13 +57,11 @@ export class Lockout {
   async begin(scope: LockScope, subject: string, source: string, trusted = false): Promise<Attempt> {
     const guards: [key: string, threshold: number][] = [[`${scope}:${subject}|${sourceOf(source)}`, this.config.lockoutThreshold]];
     if (!trusted) guards.push([`${scope}:${subject}`, this.config.lockoutAccountThreshold]);
-    const attempt: Attempt = { keys: [], locked: false, before: [] };
+    const attempt: Attempt = { keys: [], locked: false, wrote: [] };
     for (const [key, threshold] of guards) {
       let retryAfterMs = 0;
-      let previous: AttemptRecord | null = null;
-      await this.attempts.mutate(key, (current) => {
+      const written = await this.attempts.mutate(key, (current) => {
         const now = this.now();
-        previous = current;
         if (current && current.lockedUntil > now) {
           retryAfterMs = current.lockedUntil - now;
           return undefined;
@@ -79,7 +77,7 @@ export class Lockout {
       });
       if (retryAfterMs > 0) throw new ApiError('rate_limited', { reason: 'locked', retryAfterSeconds: Math.ceil(retryAfterMs / 1000) });
       attempt.keys.push(key);
-      attempt.before.push(previous);
+      attempt.wrote.push(written);
     }
     return attempt;
   }
@@ -89,11 +87,26 @@ export class Lockout {
     for (const key of attempt.keys) await this.attempts.delete(key);
   }
 
-  /** The attempt was not a guess (a correct code used twice): put the counters back as they were. */
+  /**
+   * The attempt was not a guess (a correct code used twice): its OWN count is taken back, in one read-modify-write
+   * of the counter as it is NOW. It never writes back what the counter was when the request began: failures that
+   * other requests counted in the meantime stay counted, and a lock that they started stays on. The lock is lifted
+   * only if this very attempt started it and nothing has been counted since.
+   */
   async forgive(attempt: Attempt): Promise<void> {
     for (const [index, key] of attempt.keys.entries()) {
-      const before = attempt.before[index] ?? null;
-      await this.attempts.mutate(key, () => before);
+      const mine = attempt.wrote[index] ?? null;
+      if (!mine) continue;
+      await this.attempts.mutate(key, (current) => {
+        if (!current) return undefined;
+        if (current.lockedUntil > 0) {
+          // Locked. By this attempt, with nothing counted since: undone. By anything else: it stays.
+          if (!(mine.lockedUntil > 0 && current.lockedUntil === mine.lockedUntil && current.failures === mine.failures && current.locks === mine.locks)) return undefined;
+          return { ...current, failures: current.failures - 1, lockedUntil: 0, locks: current.locks - 1 };
+        }
+        const failures = Math.max(0, current.failures - 1);
+        return failures === 0 && current.locks === 0 ? null : { ...current, failures };
+      });
     }
     attempt.locked = false;
   }

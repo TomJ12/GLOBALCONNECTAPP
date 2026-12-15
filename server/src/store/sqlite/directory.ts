@@ -245,10 +245,10 @@ export class SqlOpsDirectory implements OpsDirectory {
   async save(user: OpsUserRecord): Promise<void> {
     this.accounts.write(user, user.role);
   }
-  async update(id: string, change: (user: OpsUserRecord) => OpsUserRecord | null): Promise<OpsUserRecord | null> {
+  async update(id: string, change: (user: OpsUserRecord, everyone: () => OpsUserRecord[]) => OpsUserRecord | null): Promise<OpsUserRecord | null> {
     return this.db.tx(() => {
       const current = this.read(this.accounts.byId(id));
-      const next = current ? change(current) : null;
+      const next = current ? change(current, () => this.accounts.all().map((row) => this.read(row) as OpsUserRecord)) : null;
       if (!next) return null;
       this.accounts.write(next, next.role);
       return next;
