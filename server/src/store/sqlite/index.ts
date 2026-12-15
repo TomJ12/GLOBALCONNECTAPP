@@ -247,7 +247,7 @@ export function createSqliteStores(options: SqliteOptions): SqliteStores {
     }
   }
   const directory = new SqlDirectory(db, keys, audit);
-  const opsUsers = new SqlOpsDirectory(db, keys);
+  const opsUsers = new SqlOpsDirectory(db, keys, audit);
 
   const activations = new SqlTable<ActivationRecord>(db, 'activations', { indexed: ['userId'], secret: { field: 'pendingTotpSecret', keys } });
   const opsActivations = new SqlTable<ActivationRecord>(db, 'ops_activations', { indexed: ['userId'], secret: { field: 'pendingTotpSecret', keys } });

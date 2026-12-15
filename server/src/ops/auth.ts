@@ -36,7 +36,7 @@ import {
   verifyPassword,
 } from '../crypto';
 import { ApiError } from '../errors';
-import type { AuditParty, OpsRole, OpsSessionRecord, OpsUserRecord, Stores } from '../store/types';
+import type { AuditParty, AuditWith, OpsRole, OpsSessionRecord, OpsUserRecord, Stores } from '../store/types';
 
 const ISSUER = 'Global Connect Ops';
 const RESET_REF = 'reset.staff:';
@@ -78,7 +78,7 @@ export class OpsAuthService {
   // --- Accounts and invitations ------------------------------------------------
 
   /** Adds a staff account that still has to be activated. The caller decides who may do this. */
-  async createUser(email: string, name: string, role: OpsRole): Promise<OpsUserRecord> {
+  async createUser(email: string, name: string, role: OpsRole, audit?: AuditWith<OpsUserRecord>): Promise<OpsUserRecord> {
     const address = email.trim().toLowerCase();
     if (await this.ops.users.findByEmail(address)) throw new ApiError('validation', { fields: ['email'] });
     const user: OpsUserRecord = {
@@ -94,7 +94,7 @@ export class OpsAuthService {
       disabledAt: null,
       lastSignInAt: null,
     };
-    await this.ops.users.save(user);
+    await this.ops.users.save(user, audit);
     return user;
   }
 

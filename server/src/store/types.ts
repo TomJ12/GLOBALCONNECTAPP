@@ -72,13 +72,15 @@ export interface Directory {
    * condition did not hold). Returns the saved record, or null when nothing
    * was written.
    */
-  updateUser(id: string, change: (user: UserRecord) => UserRecord | null): Promise<UserRecord | null>;
+  updateUser(id: string, change: (user: UserRecord) => UserRecord | null, audit?: AuditWith<UserRecord>): Promise<UserRecord | null>;
+  /** Adds a NEW person together with their memberships and `audit` entries: all of it, or none of it (one transaction). */
+  createUser(user: UserRecord, memberships: Membership[], audit?: AuditWith<UserRecord>): Promise<void>;
   listUsers(): Promise<UserRecord[]>;
   getCompany(id: string): Promise<CompanyRecord | null>;
   membershipsOf(userId: string): Promise<Membership[]>;
   listCompanies(): Promise<CompanyRecord[]>;
   /** Adds a NEW company. (To change one, use updateCompany: this is never used to write a copy that was read earlier.) */
-  saveCompany(company: CompanyRecord): Promise<void>;
+  saveCompany(company: CompanyRecord, audit?: AuditWith<CompanyRecord>): Promise<void>;
   /**
    * Atomic read-modify-write of one company, in one transaction; only the
    * columns that differ are written, so a change made meanwhile to another
@@ -90,9 +92,9 @@ export interface Directory {
   /** The people in a company, with whether they can act now. No credential is read for this. */
   listMembers(companyId: string): Promise<CompanyMember[]>;
   listMemberships(): Promise<Membership[]>;
-  /** Adds the membership, or changes its role when it exists. */
-  setMembership(membership: Membership): Promise<void>;
-  removeMembership(userId: string, companyId: string): Promise<void>;
+  /** Adds the membership, or changes its role when it exists. `audit` entries are written in the same transaction. */
+  setMembership(membership: Membership, audit?: AuditWith<Membership>): Promise<void>;
+  removeMembership(userId: string, companyId: string, audit?: AuditWith<null>): Promise<void>;
 }
 
 export interface CompanyMember {
@@ -275,13 +277,14 @@ export interface OpsUserRecord {
 export interface OpsDirectory {
   findByEmail(email: string): Promise<OpsUserRecord | null>;
   get(id: string): Promise<OpsUserRecord | null>;
-  save(user: OpsUserRecord): Promise<void>;
+  /** `audit` entries are written in the same transaction as the account. */
+  save(user: OpsUserRecord, audit?: AuditWith<OpsUserRecord>): Promise<void>;
   /**
    * Atomic read-modify-write; see Directory.updateUser. `everyone` reads ALL staff inside the same transaction: a
    * rule about the staff as a whole ("there must be another active ops admin") is checked there and nowhere else,
    * so two changes at once cannot both pass it. Throwing from `change` changes nothing.
    */
-  update(id: string, change: (user: OpsUserRecord, everyone: () => OpsUserRecord[]) => OpsUserRecord | null): Promise<OpsUserRecord | null>;
+  update(id: string, change: (user: OpsUserRecord, everyone: () => OpsUserRecord[]) => OpsUserRecord | null, audit?: AuditWith<OpsUserRecord>): Promise<OpsUserRecord | null>;
   list(): Promise<OpsUserRecord[]>;
 }
 

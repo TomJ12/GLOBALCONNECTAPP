@@ -1632,9 +1632,11 @@ twoPerson('L3: an approved request that was interrupted is neither "approved" no
     assert.equal(await made(), 1, url);
     assert.equal((await h.stores.ops.approvals.get(id))?.status, 'applying');
     const mails = h.outbox.sent.length - mailsBefore;
-    // The approver's decision is already on record; the change itself is not yet recorded as done.
+    // The approver's decision is already on record. So is the change, where it was made in one transaction WITH its
+    // record (a company, a person); the invitation's own entry says what became of the email, and comes at the end.
     assert.deepEqual((await audit('ops.approval.begin')).filter((entry) => entry.detail.request === id).map((entry) => [entry.actor.label, entry.detail.action, entry.detail.passwordChecked ?? '']), [[second.email, action.slice(4), PASSWORD_APPROVALS.includes(action) ? 'yes' : '']]);
-    assert.equal((await audit(action)).filter((entry) => entry.detail.request === id).length, 0);
+    assert.equal((await audit(action)).filter((entry) => entry.detail.request === id).length, action === 'ops.staff.invite' ? 0 : 1, action);
+    if (action === 'ops.staff.invite') assert.equal((await audit('ops.staff.new')).filter((entry) => entry.target?.label === 'new@globalconnect.example').length, 1);
     const list = (await second.browser.get('/ops/approvals')).body;
     assert.match(list, /Approved, but not finished/);
     // It cannot be approved, rejected or cancelled as if it were still waiting; the requester and a non-admin cannot finish it.
@@ -2819,4 +2821,51 @@ test('O1: the last active ops admin is protected in the transaction that would r
     assert.deepEqual(left, [bo.email], `${how}: an active ops admin is always left`);
     await h.close();
   }
+});
+
+test('item 8: a change and its record are ONE transaction: when the audit entry cannot be written the change is not made, and when it is made the entry is there exactly once', async () => {
+  h = await harness();
+  const { admin, second } = await pair();
+  const third = await staff('third@globalconnect.example', 'ops');
+  const company = async (id: string) => (await h.stores.directory.getCompany(id)) as NonNullable<Awaited<ReturnType<typeof h.stores.directory.getCompany>>>;
+  const roleIn = async (userId: string, companyId: string) => (await h.stores.directory.membershipsOf(userId)).find((item) => item.companyId === companyId)?.role ?? 'none';
+  const cases: { action: string; url: string; form?: Record<string, string>; state: () => Promise<string>; after: string }[] = [
+    { action: 'ops.company.approvals', url: '/ops/companies/co_castlebrook/approvals', form: { approvalsRequired: '2' }, state: async () => String((await company('co_castlebrook')).approvalsRequired ?? 1), after: '2' },
+    { action: 'ops.company.margin', url: '/ops/companies/co_northfield/margin', form: { defaultPercent: '0.90', forwardPercent: '', overrides: '', tiers: '' }, state: async () => String((await h.stores.margins.get('co_northfield'))?.defaultBps ?? 'default'), after: '90' },
+    { action: 'ops.company.create', url: '/ops/companies', form: { name: 'Tideway Ltd', provider: 'provider-b', providerAccountId: 'S00002' }, state: async () => String((await h.stores.directory.listCompanies()).filter((item) => item.name === 'Tideway Ltd').length), after: '1' },
+    { action: 'ops.client.create', url: '/ops/users', form: { name: 'Chidi Eze', email: 'chidi@tideway.example', company1: 'co_northfield', role1: 'creator' }, state: async () => `${(await h.stores.directory.findUserByEmail('chidi@tideway.example')) ? 'person' : 'nobody'}, ${String((await h.stores.directory.listMemberships()).filter((item) => item.companyId === 'co_northfield').length)} in the company`, after: 'person, 3 in the company' },
+    { action: 'ops.client.membership.set', url: '/ops/users/usr_amira/memberships', form: { companyId: 'co_castlebrook', role: 'approver' }, state: () => roleIn('usr_amira', 'co_castlebrook'), after: 'approver' },
+    { action: 'ops.client.membership.remove', url: '/ops/users/usr_dana/memberships/remove', form: { companyId: 'co_castlebrook' }, state: () => roleIn('usr_dana', 'co_castlebrook'), after: 'none' },
+    { action: 'ops.client.disable', url: '/ops/users/usr_ben/disable', state: async () => ((await h.stores.directory.getUser('usr_ben'))?.disabledAt ? 'disabled' : 'enabled'), after: 'disabled' },
+    { action: 'ops.company.deactivate', url: '/ops/companies/co_castlebrook/deactivate', state: async () => ((await company('co_castlebrook')).deactivatedAt ? 'deactivated' : 'active'), after: 'deactivated' },
+    { action: 'ops.staff.role', url: `/ops/staff/${third.id}/role`, form: { role: 'ops_admin' }, state: async () => (await h.stores.ops.users.get(third.id))?.role ?? '', after: 'ops_admin' },
+    { action: 'ops.staff.disable', url: `/ops/staff/${third.id}/disable`, state: async () => ((await h.stores.ops.users.get(third.id))?.disabledAt ? 'disabled' : 'enabled'), after: 'disabled' },
+  ];
+  // The audit log refuses ONE kind of entry: the success entry of the action under test (as a full disk would refuse any).
+  const log = h.stores.audit as unknown as { appendNow(entry: { action: string; outcome: string }): void };
+  const appendNow = log.appendNow.bind(log);
+  let refuse: string | null = null;
+  log.appendNow = (entry) => {
+    if (entry.action === refuse && entry.outcome === 'success') throw new Error('the audit log could not be written');
+    appendNow(entry);
+  };
+  const done = async (action: string) => (await audit(action)).filter((entry) => entry.action === action && entry.outcome === 'success').length;
+  for (const item of cases) {
+    const before = await item.state();
+    assert.notEqual(before, item.after, item.action);
+    refuse = item.action;
+    const asked = await admin.act(item.url, item.form);
+    const request = /^\/ops\/approvals\//.test(asked.location) ? idOf(asked.location) : null;
+    const reply = request ? await second.act(`/ops/approvals/${request}/approve`) : asked;
+    assert.equal(reply.status, 500, `${item.action}: ${reply.location}`);
+    assert.equal(await item.state(), before, `${item.action}: with no record of it, the change was NOT made`);
+    assert.equal(await done(item.action), 0, item.action);
+    // The log can be written again: the same thing is done (an approved request is finished), and is on record once.
+    refuse = null;
+    const again = request ? await second.act(`/ops/approvals/${request}/resume`) : await admin.act(item.url, item.form);
+    assert.equal(again.status, 303, `${item.action}: ${again.body.slice(-300)}`);
+    assert.equal(await item.state(), item.after, item.action);
+    assert.equal(await done(item.action), 1, `${item.action}: on record exactly once`);
+  }
+  log.appendNow = appendNow;
 });

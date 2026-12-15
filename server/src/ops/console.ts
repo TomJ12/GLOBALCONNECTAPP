@@ -51,7 +51,7 @@ import type { SecurityNotices } from '../notify/security';
 import type { AuthenticatorResets } from '../auth/authenticatorResets';
 import type { ProviderRegistry } from '../providers/adapter';
 import { emailDomain, hasControlCharacters, isEmail, nameKey, plainText } from '../validate';
-import { approvalsRequiredOf, StoreConflict, type ApprovalRecord, type ApprovalsRequired, type AuditInput, type AuditParty, type CompanyRecord, type OpsRole, type OpsUserRecord, type ProviderKey, type Stores, type UserRecord } from '../store/types';
+import { approvalsRequiredOf, StoreConflict, type ApprovalRecord, type ApprovalsRequired, type AuditInput, type AuditParty, type AuditWith, type CompanyRecord, type OpsRole, type OpsUserRecord, type ProviderKey, type Stores, type UserRecord } from '../store/types';
 import { isActiveStaff, opsParty, type OpsAuthService, type OpsContext } from './auth';
 import { h, Html, layout, qrSvg, when } from './html';
 import { currencyDecimals } from '@/lib/money';
@@ -297,6 +297,15 @@ export async function registerOps(app: FastifyInstance, deps: OpsDeps): Promise<
         source: string;
         /** The approval request being carried out, if there is one. What an action creates is named after it, so carrying the same request out again creates nothing twice. */
         requestId?: string;
+        /**
+         * THE CHANGE AND ITS RECORD IN ONE TRANSACTION. Gives the store this action's success entry (`ops.<action>`),
+         * to be written in the very transaction that makes the change: there is then no moment at which the change
+         * is in place and the audit log does not say so, and none at which the log says so and it is not. Handed to
+         * the store write that makes the change real. `detail` may be a function, for what is only known inside the
+         * transaction. Written once however often it is handed over; an action that does not use it (see the README
+         * for which, and why) has its entry written straight after, as before.
+         */
+        record<T>(target: AuditParty | null, detail?: Record<string, string> | (() => Record<string, string>)): AuditWith<T>;
       }
       interface Applied {
         target: AuditParty | null;
@@ -576,11 +585,12 @@ export async function registerOps(app: FastifyInstance, deps: OpsDeps): Promise<
             password: direct && flagOf(def.password, prepared.params),
           });
           if (direct) {
-            const applied = await def.apply(prepared.params, { requester: ctx.user, approver: null, source });
+            const recorded = recorderOf(def.name, ctx.user, source, { confirmed: 'yes' }, false);
+            const applied = await def.apply(prepared.params, { requester: ctx.user, approver: null, source, record: recorded.record });
             const about = applied.target ?? target;
             if (about) aim(about);
             await oversee(def, prepared.params, prepared.summary, ctx.user, null, about, source);
-            return { detail: applied.detail, redirect: applied.redirect };
+            return { detail: applied.detail, redirect: applied.redirect, audited: recorded.state.written };
           }
           const request: ApprovalRecord = {
             id: `req_${randomToken().slice(0, 16)}`,
@@ -943,6 +953,18 @@ export async function registerOps(app: FastifyInstance, deps: OpsDeps): Promise<
         if (!changed || changed.status !== status || changed.decidedBy?.id !== by.id || changed.decidedAt !== decidedAt) throw new OpsError('This request is no longer waiting for a decision.', 409, 'not_pending');
       };
       const entryOf = (actor: AuditParty, action: string, target: AuditParty | null, source: string, detail: Record<string, string>): AuditInput => ({ at: now(), actor, target, action, outcome: 'success', source, detail });
+      /** See Actors.record. `written` says whether the store has been given (and so, in its transaction, wrote) the entry. */
+      const recorderOf = (name: string, requester: OpsUserRecord, source: string, more: Record<string, string>, already: boolean) => {
+        const state = { written: already };
+        const record =
+          <T>(target: AuditParty | null, detail: Record<string, string> | (() => Record<string, string>) = {}): AuditWith<T> =>
+          () => {
+            if (state.written) return null;
+            state.written = true;
+            return entryOf(opsParty(requester), `ops.${name}`, target, source, { ...(typeof detail === 'function' ? detail() : detail), ...more });
+          };
+        return { state, record };
+      };
       /**
        * Carries out a request that is in `applying`, then marks it approved together with both audit entries, in one
        * transaction. A REFUSAL (the checks no longer pass: things changed since it was asked for) puts it back to
@@ -988,9 +1010,14 @@ export async function registerOps(app: FastifyInstance, deps: OpsDeps): Promise<
         }
       };
       const carryOutNow = async (item: ApprovalRecord, def: ActionDef, requester: OpsUserRecord, approver: OpsUserRecord, source: string, extra: Record<string, string>, resuming: boolean): Promise<void> => {
+        const both = { request: item.id, requestedBy: requester.email, approvedBy: approver.email, confirmed: 'yes', ...extra };
+        // Finishing an interrupted request: if its change was made (and so recorded, in the same transaction) before
+        // the interruption, it is not recorded a second time.
+        const already = resuming && (await stores.audit.query({ action: `ops.${def.name}`, from: item.requestedAt, limit: 500 })).some((entry) => entry.action === `ops.${def.name}` && entry.outcome === 'success' && entry.detail.request === item.id);
+        const recorded = recorderOf(def.name, requester, source, both, already);
         let applied: Applied;
         try {
-          applied = await def.apply(item.params, { requester, approver, source, requestId: item.id });
+          applied = await def.apply(item.params, { requester, approver, source, requestId: item.id, record: recorded.record });
         } catch (caught) {
           const error = caught instanceof StoreConflict ? conflictError(caught) : caught;
           if (error instanceof OpsError && !resuming) {
@@ -998,14 +1025,13 @@ export async function registerOps(app: FastifyInstance, deps: OpsDeps): Promise<
           }
           throw error;
         }
-        const both = { request: item.id, requestedBy: requester.email, approvedBy: approver.email, confirmed: 'yes', ...extra };
         const target = applied.target ?? item.target;
         const done = await stores.ops.approvals.mutate(
           item.id,
           (current) => (current && current.status === 'applying' ? { ...current, status: 'approved', ...(applied.detail?.email ? { mailed: applied.detail.email } : {}) } : undefined),
           (stored) =>
             stored?.status === 'approved'
-              ? [entryOf(opsParty(requester), `ops.${def.name}`, target, source, { ...applied.detail, ...both }), entryOf(opsParty(approver), 'ops.approval.approve', target, source, { ...both, action: def.name, ...(resuming ? { resumed: 'yes' } : {}) })]
+              ? [...(recorded.state.written ? [] : [entryOf(opsParty(requester), `ops.${def.name}`, target, source, { ...applied.detail, ...both })]), entryOf(opsParty(approver), 'ops.approval.approve', target, source, { ...both, action: def.name, ...(resuming ? { resumed: 'yes' } : {}) })]
               : null,
         );
         if (done?.status !== 'approved') throw new OpsError('This request is no longer being carried out.', 409, 'not_pending');
@@ -1284,7 +1310,7 @@ export async function registerOps(app: FastifyInstance, deps: OpsDeps): Promise<
           await assertMappingAllowed(mapping, null);
           return { params: { name: mapping.name, provider: PROVIDERS[mapping.providerKey].slug, providerAccountId: mapping.providerAccountId, providerContactId: mapping.providerContactId }, summary: `Create company “${mapping.name}” on ${PROVIDERS[mapping.providerKey].label}, account ${mapping.providerAccountId}`, warnings: ['Everyone later attached to this company will see and move the money in that provider account. It starts with one approval required for payments.'] };
         },
-        async apply(params, { requestId }) {
+        async apply(params, { requestId, record }) {
           const mapping = mappingOf(params);
           // Named after the request that creates it: carrying the same request out twice makes one company.
           const company: CompanyRecord = { id: requestId ? `co_${sha256(`company:${requestId}`).slice(0, 12)}` : `co_${randomToken().slice(0, 12)}`, ...mapping, deactivatedAt: null };
@@ -1293,7 +1319,7 @@ export async function registerOps(app: FastifyInstance, deps: OpsDeps): Promise<
           await assertNameFree(mapping.name, null);
           await assertMappingAllowed(mapping, null);
           // The database refuses a second company with this name or this provider account, even if two requests are approved at the same moment.
-          await stores.directory.saveCompany(company);
+          await stores.directory.saveCompany(company, record(companyParty(company), { provider: PROVIDERS[company.providerKey].slug, providerAccountId: company.providerAccountId }));
           return { target: companyParty(company), detail: { provider: PROVIDERS[company.providerKey].slug, providerAccountId: company.providerAccountId }, redirect: `/ops/companies/${company.id}?done=created` };
         },
       });
@@ -1360,7 +1386,7 @@ export async function registerOps(app: FastifyInstance, deps: OpsDeps): Promise<
             warnings,
           };
         },
-        async apply(params, { requester, source }) {
+        async apply(params, { requester, source, record }) {
           const company = await companyOf(params.id);
           const mapping = mappingOf(params);
           // What was approved is what is done: a "same mapping" request can never change the mapping.
@@ -1390,7 +1416,7 @@ export async function registerOps(app: FastifyInstance, deps: OpsDeps): Promise<
             const renamed = mapping.name !== current.name;
             previousName = renamed ? current.name : null;
             return { ...current, ...mapping, ...(renamed ? { previousName: current.name, renamedAt: now() } : {}) };
-          });
+          }, record(companyParty({ id: company.id, name: mapping.name }), () => ({ ...detail, ...(previousName ? { previousName } : {}) })));
           if (!saved) throw new OpsError('No such company.', 404, 'not_found');
           if (previousName) detail.previousName = previousName;
           if (repoint) registry.invalidate(company.id);
@@ -1427,7 +1453,7 @@ export async function registerOps(app: FastifyInstance, deps: OpsDeps): Promise<
             warnings,
           };
         },
-        async apply(params) {
+        async apply(params, { record }) {
           const company = await companyOf(params.id);
           const wanted = Number(oneOf(params.approvalsRequired ?? '', ['0', '1', '2'], 'number of approvals')) as ApprovalsRequired;
           // Read and written in one transaction, and only this column: what was approved was a change FROM a particular
@@ -1437,7 +1463,7 @@ export async function registerOps(app: FastifyInstance, deps: OpsDeps): Promise<
             const from = approvalsRequiredOf(current);
             if (from !== wanted && String(from) !== params.from) throw new OpsError('The company’s approval rule changed since this was requested. Make the request again.', 409, 'stale');
             return { ...current, approvalsRequired: wanted };
-          });
+          }, record(companyParty(company), { from: params.from ?? '', to: String(wanted) }));
           if (!saved) throw new OpsError('No such company.', 404, 'not_found');
           return { target: companyParty(company), detail: { from: params.from ?? '', to: String(wanted) }, redirect: `/ops/companies/${company.id}?done=saved` };
         },
@@ -1560,10 +1586,13 @@ export async function registerOps(app: FastifyInstance, deps: OpsDeps): Promise<
               return { ...wanted, companyId: company.id, updatedAt: at, updatedBy: actors.requester.email, approvedBy: actors.approver?.email ?? null };
             },
             // ON RECORD WITH THE CHANGE ITSELF (one transaction): who, which company, from what, to what. One person did this alone.
-            (saved) =>
-              changed && saved
-                ? { at, actor: opsParty(actors.requester), target: companyParty(company), action: 'ops.margin.changed', outcome: 'success', source: actors.source, detail: { company: company.name, from: describeMargin(JSON.parse(from) as MarginConfig), to: describeMargin(wanted), by: actors.requester.email, approvedBy: actors.approver?.email ?? 'nobody: one person may change a margin' } }
-                : null,
+            (saved) => {
+              const own = actors.record<unknown>(companyParty(company), () => ({ from: describeMargin(JSON.parse(from) as MarginConfig), to: describeMargin(wanted) }))(saved);
+              const entries: AuditInput[] = own === null ? [] : Array.isArray(own) ? own : [own];
+              return changed && saved
+                ? [{ at, actor: opsParty(actors.requester), target: companyParty(company), action: 'ops.margin.changed', outcome: 'success', source: actors.source, detail: { company: company.name, from: describeMargin(JSON.parse(from) as MarginConfig), to: describeMargin(wanted), by: actors.requester.email, approvedBy: actors.approver?.email ?? 'nobody: one person may change a margin' } }, ...entries]
+                : entries;
+            },
           );
           return { target: companyParty(company), detail: { from: describeMargin(JSON.parse(from) as MarginConfig), to: describeMargin(wanted) }, redirect: `/ops/companies/${company.id}?done=saved` };
         },
@@ -1653,10 +1682,10 @@ ${mismatched.length > 0 ? h`<div class="card"><h2>Booked WITHOUT the client’s 
               warnings: [deactivate ? `${people}. None of them will be able to select or use this company until it is reactivated${TWO}.` : `${people} and will be able to use it again.`],
             };
           },
-          async apply(params) {
+          async apply(params, { record }) {
             const company = await companyOf(params.id);
             // Only this column, on the row as it is now.
-            await stores.directory.updateCompany(company.id, (current) => ({ ...current, deactivatedAt: deactivate ? (current.deactivatedAt ?? now()) : null }));
+            await stores.directory.updateCompany(company.id, (current) => ({ ...current, deactivatedAt: deactivate ? (current.deactivatedAt ?? now()) : null }), record(companyParty(company)));
             return { target: companyParty(company), redirect: `/ops/companies/${company.id}?done=saved` };
           },
         });
@@ -1736,7 +1765,7 @@ ${mismatched.length > 0 ? h`<div class="card"><h2>Booked WITHOUT the client’s 
           warnings.push(`No email is sent yet. The account cannot be used until an activation link is emailed to ${maskEmail(email)} from the person’s page (a separate request).`);
           return { params, summary: `Create client user ${name} <${email}> in ${[...memberships.values()].map(({ company, role }) => `${describe(company)} as ${role}`).join(', ')}`, warnings };
         },
-        async apply(params, { requestId, source }) {
+        async apply(params, { requestId, source, record }) {
           // Named after the request that creates it: carrying the same request out twice makes one person.
           const id = requestId ? `usr_${sha256(`client:${requestId}`).slice(0, 12)}` : `usr_${randomToken().slice(0, 12)}`;
           const made = await stores.directory.getUser(id);
@@ -1749,8 +1778,12 @@ ${mismatched.length > 0 ? h`<div class="card"><h2>Booked WITHOUT the client’s 
           }
           const { name, email, memberships } = await newClientOf(params);
           const user: UserRecord = { id, email, name, passwordHash: null, totpSecret: null, lastTotpStep: 0, recoveryCodeHashes: [], activatedAt: null, disabledAt: null, lastSignInAt: null };
-          await stores.directory.saveUser(user);
-          for (const [companyId, { role }] of memberships) await stores.directory.setMembership({ userId: user.id, companyId, role });
+          // The person, every membership and the record of it: all, or none.
+          await stores.directory.createUser(
+            user,
+            [...memberships].map(([companyId, { role }]) => ({ userId: user.id, companyId, role })),
+            record(clientParty(user), { companies: [...memberships].map(([companyId, { role }]) => `${companyId}:${role}`).join(' ') }),
+          );
           await tellCompanyAdmins('company_access_given', user, [...memberships.keys()], source);
           return { target: clientParty(user), detail: { companies: [...memberships].map(([companyId, { role }]) => `${companyId}:${role}`).join(' ') }, redirect: `/ops/users/${user.id}?done=created` };
         },
@@ -1812,11 +1845,11 @@ ${locked && h`<div class="card"><h2>Unlock</h2><p class="muted">Clears the faile
             warnings: [await domainCheck(user.email, company, user.id)],
           };
         },
-        async apply(params, { source }) {
+        async apply(params, { source, record }) {
           const user = await clientOf(params.id);
           const company = await companyOf(params.companyId);
           const role = oneOf(params.role ?? '', CLIENT_ROLES, 'role');
-          await stores.directory.setMembership({ userId: user.id, companyId: company.id, role });
+          await stores.directory.setMembership({ userId: user.id, companyId: company.id, role }, record(clientParty(user), { company: company.id, role }));
           await tellCompanyAdmins('company_access_given', user, [company.id], source);
           return { target: clientParty(user), detail: { company: company.id, role }, redirect: `/ops/users/${user.id}?done=saved` };
         },
@@ -1833,9 +1866,9 @@ ${locked && h`<div class="card"><h2>Unlock</h2><p class="muted">Clears the faile
           if (!role) throw new OpsError('The person is not in that company.');
           return { params: { id: user.id, companyId: company.id }, summary: `Remove ${user.name} <${user.email}> (${role}) from ${describe(company)}`, warnings: [`They lose access to this company at once.${config.fourEyes ? ' Putting them back needs a second staff member.' : ''}`] };
         },
-        async apply(params) {
+        async apply(params, { record }) {
           const user = await clientOf(params.id);
-          await stores.directory.removeMembership(user.id, params.companyId ?? '');
+          await stores.directory.removeMembership(user.id, params.companyId ?? '', record(clientParty(user), { company: params.companyId ?? '' }));
           return { target: clientParty(user), detail: { company: params.companyId ?? '' }, redirect: `/ops/users/${user.id}?done=saved` };
         },
       });
@@ -1946,8 +1979,9 @@ ${locked && h`<div class="card"><h2>Unlock</h2><p class="muted">Clears the faile
         });
       simple('unlock', 'client.unlock', 'unlocked', { verb: 'Unlock', consequence: () => 'Clears the count of failed sign-in attempts, so the person can try again now. Their password and authenticator are not changed.' }, async (user) => auth.unlock(user));
       simple('revoke-sessions', 'client.revoke_sessions', 'revoked', { verb: 'Revoke all sessions of', consequence: (sessions) => `Ends their ${sessions}. They are signed out everywhere and can sign in again.` }, async (user, { requester, source }) => ({ sessions: String(await revokeClientSessions(requester, user, source, 'revoked by ops')) }));
-      simple('disable', 'client.disable', 'disabled', { verb: 'Disable', danger: true, consequence: (sessions) => `They cannot sign in until re-enabled${TWO}. Ends their ${sessions} and cancels any unused activation link.` }, async (user, { requester, source }) => {
-        await stores.directory.updateUser(user.id, (current) => ({ ...current, disabledAt: now() }));
+      simple('disable', 'client.disable', 'disabled', { verb: 'Disable', danger: true, consequence: (sessions) => `They cannot sign in until re-enabled${TWO}. Ends their ${sessions} and cancels any unused activation link.` }, async (user, { requester, source, record }) => {
+        // On record in the transaction that disables the person; what follows only clears up after it.
+        await stores.directory.updateUser(user.id, (current) => ({ ...current, disabledAt: now() }), record(clientParty(user)));
         await stores.auth.activations.deleteWhere({ userId: user.id });
         await revokeClientSessions(requester, user, source, 'user disabled');
         // A reset that was waiting has nobody left to reset.
@@ -1960,8 +1994,8 @@ ${locked && h`<div class="card"><h2>Unlock</h2><p class="muted">Clears the faile
         'client.enable',
         'enabled',
         { verb: 'Re-enable', consequence: () => 'They can sign in again with the password and authenticator they had before.' },
-        async (user) => {
-          await stores.directory.updateUser(user.id, (current) => ({ ...current, disabledAt: null }));
+        async (user, { record }) => {
+          await stores.directory.updateUser(user.id, (current) => ({ ...current, disabledAt: null }), record(clientParty(user)));
           await notices.send({ id: user.id, email: user.email, name: user.name }, 'client', 'account_enabled');
         },
         true,
@@ -2054,9 +2088,10 @@ ${locked && h`<div class="card"><h2>Unlock</h2><p class="muted">Clears the faile
             return { target: opsParty(begun), detail: { role: begun.role, ...mailed }, redirect: `/ops/staff/${begun.id}?done=mailed_${mailed.email}` };
           }
           const { name, email, role } = await newStaffOf(params);
-          const user = await opsAuth.createUser(email, name, role);
-          // On its own line in the audit log, where it is looked for: somebody new can now act as staff.
-          await append(opsParty(requester), 'ops.staff.new', 'success', opsParty(user), source, { role, requestedBy: requester.email, approvedBy: approver?.email ?? '(four-eyes off)', how: 'console invite' });
+          // On its own line in the audit log, where it is looked for: somebody new can now act as staff. Written in the
+          // transaction that creates the account. (This action's own entry says what became of the email, which is only
+          // known afterwards, so it follows.)
+          const user = await opsAuth.createUser(email, name, role, (made) => entryOf(opsParty(requester), 'ops.staff.new', opsParty(made), source, { role, requestedBy: requester.email, approvedBy: approver?.email ?? '(four-eyes off)', how: 'console invite' }));
           const mailed = await mailStaffLink(user);
           return { target: opsParty(user), detail: { role, ...mailed }, redirect: `/ops/staff/${user.id}?done=mailed_${mailed.email}` };
         },
@@ -2120,12 +2155,16 @@ ${
           else if (user.id === requesterId) throw new OpsError('You cannot do this to your own account.', 403, 'self');
           return { role };
         },
-        async (user, params) => {
-          // The check and the change in ONE transaction.
-          await stores.ops.users.update(user.id, (current, everyone) => {
-            if (params.role !== 'ops_admin') assertAnotherAdmin(current, everyone());
-            return { ...current, role: params.role as OpsRole };
-          });
+        async (user, params, { record }) => {
+          // The check, the change and the record of it in ONE transaction.
+          await stores.ops.users.update(
+            user.id,
+            (current, everyone) => {
+              if (params.role !== 'ops_admin') assertAnotherAdmin(current, everyone());
+              return { ...current, role: params.role as OpsRole };
+            },
+            record(opsParty(user), { role: params.role ?? '' }),
+          );
           return { role: params.role ?? '' };
         },
       );
@@ -2137,12 +2176,16 @@ ${
           await assertStaffRemovalAllowed(stores, requesterId, user);
           return {};
         },
-        async (user, _params, { requester, source }) => {
-          // The check and the change in ONE transaction.
-          await stores.ops.users.update(user.id, (current, everyone) => {
-            assertAnotherAdmin(current, everyone());
-            return { ...current, disabledAt: now() };
-          });
+        async (user, _params, { requester, source, record }) => {
+          // The check, the change and the record of it in ONE transaction.
+          await stores.ops.users.update(
+            user.id,
+            (current, everyone) => {
+              assertAnotherAdmin(current, everyone());
+              return { ...current, disabledAt: now() };
+            },
+            record(opsParty(user)),
+          );
           await stores.ops.activations.deleteWhere({ userId: user.id });
           const total = await opsAuth.revokeAllSessions(user.id);
           await append(opsParty(requester), 'ops.session_revoked', 'success', opsParty(user), source, { sessions: String(total), why: 'staff disabled' });
@@ -2156,8 +2199,8 @@ ${
           if (user.id === requesterId) throw new OpsError('You cannot do this to your own account.', 403, 'self');
           return {};
         },
-        async (user) => {
-          await stores.ops.users.update(user.id, (current) => ({ ...current, disabledAt: null }));
+        async (user, _params, { record }) => {
+          await stores.ops.users.update(user.id, (current) => ({ ...current, disabledAt: null }), record(opsParty(user)));
         },
       );
       staffAction(

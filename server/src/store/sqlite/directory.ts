@@ -111,14 +111,22 @@ export class SqlDirectory implements Directory {
   async saveUser(user: UserRecord): Promise<void> {
     this.accounts.write(user);
   }
-  async updateUser(id: string, change: (user: UserRecord) => UserRecord | null): Promise<UserRecord | null> {
+  async updateUser(id: string, change: (user: UserRecord) => UserRecord | null, audit?: AuditWith<UserRecord>): Promise<UserRecord | null> {
     // Read, decide and write under one write lock.
     return this.db.tx(() => {
       const current = this.accounts.read(this.accounts.byId(id));
       const next = current ? change(current) : null;
       if (!next) return null;
       this.accounts.write(next);
+      writeAudit(this.audit, audit, next);
       return next;
+    });
+  }
+  async createUser(user: UserRecord, memberships: Membership[], audit?: AuditWith<UserRecord>): Promise<void> {
+    this.db.tx(() => {
+      this.accounts.write(user);
+      for (const record of memberships) this.writeMembership({ ...record, userId: user.id });
+      writeAudit(this.audit, audit, user);
     });
   }
   async listUsers(): Promise<UserRecord[]> {
@@ -158,11 +166,14 @@ export class SqlDirectory implements Directory {
       throw error;
     }
   }
-  async saveCompany(record: CompanyRecord): Promise<void> {
+  async saveCompany(record: CompanyRecord, audit?: AuditWith<CompanyRecord>): Promise<void> {
     const columns = this.columnsOf(record);
     const names = Object.keys(columns);
     // INSERT only: an existing company is changed with updateCompany, never by writing back a copy read earlier.
-    this.guarded(() => this.db.run(`INSERT INTO companies (id, ${names.join(', ')}) VALUES (?, ${names.map(() => '?').join(', ')})`, record.id, ...Object.values(columns)));
+    this.db.tx(() => {
+      this.guarded(() => this.db.run(`INSERT INTO companies (id, ${names.join(', ')}) VALUES (?, ${names.map(() => '?').join(', ')})`, record.id, ...Object.values(columns)));
+      writeAudit(this.audit, audit, record);
+    });
   }
   async updateCompany(id: string, change: (company: CompanyRecord) => CompanyRecord | null, audit?: AuditWith<CompanyRecord>): Promise<CompanyRecord | null> {
     return this.db.tx(() => {
@@ -212,11 +223,20 @@ export class SqlDirectory implements Directory {
   async listMemberships(): Promise<Membership[]> {
     return this.db.all('SELECT * FROM memberships ORDER BY rowid').map(membership);
   }
-  async setMembership(record: Membership): Promise<void> {
+  private writeMembership(record: Membership): void {
     this.db.run('INSERT INTO memberships (user_id, company_id, role) VALUES (?, ?, ?) ON CONFLICT (user_id, company_id) DO UPDATE SET role = excluded.role', record.userId, record.companyId, record.role);
   }
-  async removeMembership(userId: string, companyId: string): Promise<void> {
-    this.db.run('DELETE FROM memberships WHERE user_id = ? AND company_id = ?', userId, companyId);
+  async setMembership(record: Membership, audit?: AuditWith<Membership>): Promise<void> {
+    this.db.tx(() => {
+      this.writeMembership(record);
+      writeAudit(this.audit, audit, record);
+    });
+  }
+  async removeMembership(userId: string, companyId: string, audit?: AuditWith<null>): Promise<void> {
+    this.db.tx(() => {
+      this.db.run('DELETE FROM memberships WHERE user_id = ? AND company_id = ?', userId, companyId);
+      writeAudit(this.audit, audit, null);
+    });
   }
   rotateKeys(): number {
     return this.accounts.rotate();
@@ -228,6 +248,7 @@ export class SqlOpsDirectory implements OpsDirectory {
   constructor(
     private readonly db: Db,
     keys: DataKeys,
+    private readonly audit?: { appendNow(entry: AuditInput): void },
   ) {
     this.accounts = new Accounts(db, 'ops_users', keys);
   }
@@ -242,15 +263,19 @@ export class SqlOpsDirectory implements OpsDirectory {
   async get(id: string): Promise<OpsUserRecord | null> {
     return this.read(this.accounts.byId(id));
   }
-  async save(user: OpsUserRecord): Promise<void> {
-    this.accounts.write(user, user.role);
+  async save(user: OpsUserRecord, audit?: AuditWith<OpsUserRecord>): Promise<void> {
+    this.db.tx(() => {
+      this.accounts.write(user, user.role);
+      writeAudit(this.audit, audit, user);
+    });
   }
-  async update(id: string, change: (user: OpsUserRecord, everyone: () => OpsUserRecord[]) => OpsUserRecord | null): Promise<OpsUserRecord | null> {
+  async update(id: string, change: (user: OpsUserRecord, everyone: () => OpsUserRecord[]) => OpsUserRecord | null, audit?: AuditWith<OpsUserRecord>): Promise<OpsUserRecord | null> {
     return this.db.tx(() => {
       const current = this.read(this.accounts.byId(id));
       const next = current ? change(current, () => this.accounts.all().map((row) => this.read(row) as OpsUserRecord)) : null;
       if (!next) return null;
       this.accounts.write(next, next.role);
+      writeAudit(this.audit, audit, next);
       return next;
     });
   }
