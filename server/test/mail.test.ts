@@ -37,6 +37,7 @@ const SAMPLES: { [N in TemplateName]: Parameters<(typeof TEMPLATES)[N]>[0] } = {
   'reset.staff': { name: 'Amira Shah', link: `${OPS}/ops/reset#code=ABCDE-FGHIJ-KLMNO-PQRST`, validForMs: 30 * 60_000 },
   'security.notice': { name: 'Amira Shah', audience: 'client', kind: 'password_changed', at: 0 },
   'ops.oversight': { what: 'Create client user Chidi Eze (chidi@tideway.example)', by: 'ops.admin@staff.example', approvedBy: null, at: 0, mode: 'single' },
+  'ops.oversight_digest': { count: 1, lines: ['What: Create client user Chidi Eze', 'By: ops.admin[@]staff[.]example (alone: the console is in single-person mode)', 'When: 1970-01-01 00:00 UTC.', ''] },
   'security.reset_warning': { name: 'Amira Shah', at: 0, delayMs: 24 * 60 * 60_000, cancelLink: `${APP}/cancel-reset#token=ar_0123456789abcdef.c2lnbmF0dXJl` },
   notification: { name: 'Amira Shah', kind: 'payment_awaiting', note: PAYMENT_NOTE },
   'notification.digest': {},

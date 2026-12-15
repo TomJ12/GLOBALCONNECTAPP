@@ -546,7 +546,7 @@ export interface MailRecord {
   template: string;
   body: string | null;
   /** Which allowance it is counted against (mail/queue.ts). Rows written before classes existed have none: it is worked out from the template. */
-  class?: 'security' | 'links' | 'payments' | 'rates' | 'digest';
+  class?: 'security' | 'links' | 'payments' | 'rates' | 'digest' | 'oversight';
   /** `suppressed`: an ordinary notification that was folded into the hourly digest instead of being sent by itself. */
   status: 'queued' | 'sending' | 'sent' | 'failed' | 'suppressed';
   /** Set while it waits for its hourly allowance: which limit ("recipient" or "global"). It is still queued and will be sent. */

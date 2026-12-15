@@ -255,6 +255,20 @@ export const TEMPLATES = {
       'You are sent this because your address is the oversight address in the server’s settings. Staff cannot change that from the console. If you did not expect this change, ask the person named above, and look at the audit log in the console.',
     ],
   }),
+  /**
+   * SEVERAL oversight notices in one email (mail/queue.ts: when one address has already had many in the hour).
+   * `lines` are the What / By / When lines of the notices it stands for, exactly as each was written out for its own
+   * email: every action is still named, none is left out.
+   */
+  'ops.oversight_digest': (data: { count: number; lines: string[] }): Draft => ({
+    subject: `Global Connect ops: ${String(data.count)} more high-impact changes were made`,
+    lines: [
+      `${String(data.count)} more high-impact changes were made in the Global Connect ops console. Your address has already been sent many notices in the last hour, so these are listed together; each is also in the audit log (ops.oversight) and in the console’s list of high-impact changes.`,
+      '',
+      ...data.lines,
+      'You are sent this because your address is the oversight address in the server’s settings. Staff cannot change that from the console.',
+    ],
+  }),
   // A NOTIFICATION the person can turn off (rate alerts, approvals, their own payments). No link, no code, no bank details.
   notification: (data: { name: string; kind: NotificationKind; note: unknown }): Draft => ({
     subject: NOTIFICATION_SUBJECT(data.kind),

@@ -23,6 +23,7 @@
  *    payments   payments to approve, own payments     the configured allowance
  *    rates      rate alerts                           half the configured allowance
  *    digest     "more is waiting in the app"          one per address per hour
+ *    oversight  notices of high-impact ops changes    counted by itself, never held back (see below)
  *
  *   Each class is counted separately, per address and overall, over the last
  *   hour of what was actually SENT (from the outbox itself, so a restart does
@@ -34,6 +35,15 @@
  *   an ordinary notification (payments, rates) over the PER-ADDRESS allowance
  *   is folded into one digest email per hour that says more is waiting in the
  *   app, where every notification is listed anyway.
+ *
+ *   OVERSIGHT NOTICES (to the addresses in the server's settings, about what staff did) are a class of their
+ *   own: they are never held back by an allowance, and they are not counted against any other class's, so a
+ *   member of staff who makes many changes can neither delay the notice of the next one nor use up the security
+ *   notices of clients. So that the same member of staff cannot bury one notice under a flood either: once an
+ *   address has had OVERSIGHT_INDIVIDUAL_PER_HOUR notices in the hour, a further notice goes out by itself, at
+ *   once, only if it is the FIRST of its kind of action in that hour; the others are sent together in a digest
+ *   that still lists every one of them (what, by whom, when), at once if no digest went to that address in the
+ *   last OVERSIGHT_DIGEST_EVERY_MS and otherwise as soon as that time is up. None is dropped.
  *
  *  - The body (which may hold a single-use link) is stored ENCRYPTED and is
  *    erased as soon as the message is sent, has failed for good, or was folded
@@ -88,10 +98,15 @@ const SYSTEM = { type: 'system' as const, id: null, label: 'mail' };
 
 export type MailClass = NonNullable<MailRecord['class']>;
 export const classOf = (template: string, category: string): MailClass =>
-  template === 'notification.digest' ? 'digest' : template.startsWith('activation.') || template.startsWith('reset.') ? 'links' : template === 'security.notice' || category === 'security' ? 'security' : category === 'rates' ? 'rates' : 'payments';
+  template === 'ops.oversight' || template === 'ops.oversight_digest' ? 'oversight' : template === 'notification.digest' ? 'digest' : template.startsWith('activation.') || template.startsWith('reset.') ? 'links' : template === 'security.notice' || category === 'security' ? 'security' : category === 'rates' ? 'rates' : 'payments';
 /** Security and link mail per address per hour: fixed, and not taken from anybody else's allowance. */
 export const SECURITY_PER_RECIPIENT = 12;
 export const LINKS_PER_RECIPIENT = 6;
+/** Oversight notices one address gets one by one in an hour; beyond that, see the head of this file. */
+export const OVERSIGHT_INDIVIDUAL_PER_HOUR = 20;
+export const OVERSIGHT_DIGEST_EVERY_MS = 5 * 60_000;
+/** The `ref` of an oversight notice: which kind of action it reports. */
+export const OVERSIGHT_REF = 'oversight:';
 
 /**
  * Where a message stands. `deferred`: over its hourly allowance for now; it will be sent, later.
@@ -142,6 +157,7 @@ export class MailQueue {
   /** How many of a class may be sent per hour: to one address, and overall. */
   allowance(kind: MailClass): { recipient: number; global: number } {
     const { perRecipientPerHour, globalPerHour } = this.options;
+    if (kind === 'oversight') return { recipient: Number.POSITIVE_INFINITY, global: Number.POSITIVE_INFINITY };
     if (kind === 'security') return { recipient: Math.max(SECURITY_PER_RECIPIENT, 1), global: globalPerHour };
     if (kind === 'links') return { recipient: LINKS_PER_RECIPIENT, global: globalPerHour };
     if (kind === 'rates') return { recipient: Math.max(1, Math.floor(perRecipientPerHour / 2)), global: Math.max(1, Math.floor(globalPerHour / 2)) };
@@ -229,18 +245,25 @@ export class MailQueue {
   }
 
   /** What was sent in the last hour, by class: overall and to each address. Read through the indexes on the hour sent. */
-  private async sentLastHour(at: number): Promise<{ global: Map<MailClass, number>; byRecipient: Map<string, number> }> {
+  private async sentLastHour(at: number): Promise<{ global: Map<MailClass, number>; byRecipient: Map<string, number>; oversight: Map<string, { individual: number; actions: Set<string>; lastDigestAt: number }> }> {
     const { table } = this.options;
     const hour = Math.floor(at / HOUR);
     const rows = [...(await table.list({ sentHour: hour })), ...(await table.list({ sentHour: hour - 1 })), ...(await table.list({ status: 'sending' }))].filter((row) => row.status === 'sending' || (row.sentAt ?? 0) > at - HOUR);
     const global = new Map<MailClass, number>();
     const byRecipient = new Map<string, number>();
+    const oversight = new Map<string, { individual: number; actions: Set<string>; lastDigestAt: number }>();
     for (const row of rows) {
       const kind = row.class ?? classOf(row.template, row.category);
+      if (kind === 'oversight') {
+        const seen = oversight.get(row.to) ?? { individual: 0, actions: new Set<string>(), lastDigestAt: 0 };
+        if (row.template === 'ops.oversight') (seen.individual += 1), seen.actions.add(row.ref ?? '');
+        else seen.lastDigestAt = Math.max(seen.lastDigestAt, row.sentAt ?? at);
+        oversight.set(row.to, seen);
+      }
       global.set(kind, (global.get(kind) ?? 0) + 1);
       byRecipient.set(`${kind}\n${row.to}`, (byRecipient.get(`${kind}\n${row.to}`) ?? 0) + 1);
     }
-    return { global, byRecipient };
+    return { global, byRecipient, oversight };
   }
 
   private async pass(): Promise<void> {
@@ -248,15 +271,29 @@ export class MailQueue {
     const at = now();
     const ready = (row: MailRecord): boolean => (row.status === 'queued' && row.nextAttemptAt <= at) || (row.status === 'sending' && (row.attemptAt ?? 0) <= at - STUCK_MS);
     // Only what is waiting is read (by the index on status), oldest first; security and links go before the rest.
-    const order: MailClass[] = ['security', 'links', 'digest', 'payments', 'rates'];
+    const order: MailClass[] = ['security', 'oversight', 'links', 'digest', 'payments', 'rates'];
     const due = [...(await table.list({ status: 'queued' })), ...(await table.list({ status: 'sending' }))]
       .filter(ready)
       .map((row) => ({ row, kind: row.class ?? classOf(row.template, row.category) }))
       .sort((a, b) => order.indexOf(a.kind) - order.indexOf(b.kind) || a.row.createdAt - b.row.createdAt);
     if (due.length === 0) return;
     const sent = await this.sentLastHour(at);
+    /** Oversight notices to go out together, by address (see the head of this file). */
+    const together = new Map<string, MailRecord[]>();
     for (const { row: candidate, kind } of due) {
       const rowKey = candidate.key;
+      if (candidate.template === 'ops.oversight' && candidate.status === 'queued') {
+        const seen = sent.oversight.get(candidate.to) ?? { individual: 0, actions: new Set<string>(), lastDigestAt: 0 };
+        sent.oversight.set(candidate.to, seen);
+        if (seen.individual >= OVERSIGHT_INDIVIDUAL_PER_HOUR && seen.actions.has(candidate.ref ?? '')) {
+          const digestAt = seen.lastDigestAt + OVERSIGHT_DIGEST_EVERY_MS;
+          if (at >= digestAt) together.set(candidate.to, [...(together.get(candidate.to) ?? []), candidate]);
+          else await table.mutate(rowKey, (current) => (current && current.id === candidate.id && current.status === 'queued' ? { ...current, deferred: 'oversight digest', nextAttemptAt: digestAt, lastError: 'waits for the next oversight digest' } : undefined));
+          continue;
+        }
+        seen.individual += 1;
+        seen.actions.add(candidate.ref ?? '');
+      }
       // PAST ITS DEADLINE (a link that would arrive dead or far too late): not sent. On record as failed, and on the Mail page.
       if (candidate.deadline !== undefined && candidate.deadline !== null && at > candidate.deadline && candidate.status === 'queued') {
         const late = await table.mutate(rowKey, (current) => (current && current.id === candidate.id && current.status === 'queued' ? { ...current, status: 'failed', body: null, deferred: null, lastError: 'not sent in time' } : undefined));
@@ -268,7 +305,7 @@ export class MailQueue {
       const recipientKey = `${kind}\n${candidate.to}`;
       // OVERSIGHT NOTICES ARE NEVER HELD BACK by an allowance: the member of staff whose actions they report must not
       // be able to delay one by doing a dozen other things first. (They go only to the addresses in the server's settings.)
-      const exempt = candidate.template === 'ops.oversight';
+      const exempt = kind === 'oversight';
       const over = exempt ? null : (sent.byRecipient.get(recipientKey) ?? 0) >= allowance.recipient ? 'recipient' : (sent.global.get(kind) ?? 0) >= allowance.global ? 'global' : null;
       if (over && candidate.status === 'queued') {
         if (over === 'recipient' && (kind === 'payments' || kind === 'rates')) {
@@ -322,6 +359,44 @@ export class MailQueue {
       );
       if (final) await audit.append({ at: done, actor: SYSTEM, target: null, action: 'system.mail.failed', outcome: 'failure', source: '', detail: { mail: claimed.id, template: claimed.template, category: claimed.category, attempts: String(claimed.attempts), error: failure } });
     }
+    for (const [to, rows] of together) await this.foldOversight(to, rows, at);
+  }
+
+  /**
+   * Oversight notices beyond what one address is sent one by one: ONE email that lists every one of them. The
+   * notices themselves are marked as folded into it; the digest is queued in their place and sent in the next pass,
+   * which follows at once.
+   */
+  private async foldOversight(to: string, rows: MailRecord[], at: number): Promise<void> {
+    const { table, audit } = this.options;
+    const lines: string[] = [];
+    const folded: MailRecord[] = [];
+    for (const row of rows) {
+      let text = '';
+      try {
+        text = (JSON.parse(row.body ?? '') as { text: string }).text;
+      } catch {
+        continue;
+      }
+      const kept = text.split('\n').filter((line) => /^(What|By|When): /.test(line));
+      if (kept.length === 0) continue;
+      lines.push(...kept, '');
+      folded.push(row);
+    }
+    if (folded.length === 0) return;
+    const request = mailOf({ to, template: 'ops.oversight_digest', data: { count: folded.length, lines }, key: `oversight-digest:${to}:${at}:${randomToken().slice(0, 8)}`, category: 'security' });
+    const rendered = render(request.template as TemplateName, request.data, this.options.links);
+    // The digest is written FIRST: a notice is only marked as folded once the email that names it exists.
+    await table.mutate(this.keyOf(request.key), (current) =>
+      current
+        ? undefined
+        : { id: `mail_${randomToken().slice(0, 16)}`, key: this.keyOf(request.key), to, category: 'security', class: 'oversight', template: 'ops.oversight_digest', body: JSON.stringify(rendered), status: 'queued', attempts: 0, nextAttemptAt: at, attemptAt: null, createdAt: at, sentAt: null, sentHour: null, deferred: null, lastError: null },
+    );
+    for (const row of folded) {
+      const done = await table.mutate(row.key, (current) => (current && current.id === row.id && current.status === 'queued' ? { ...current, status: 'suppressed', body: null, deferred: null, lastError: 'in oversight digest' } : undefined));
+      if (done?.status === 'suppressed') await audit.append({ at, actor: SYSTEM, target: null, action: 'system.mail.digest', outcome: 'success', source: '', detail: { mail: row.id, template: row.template, class: 'oversight' } });
+    }
+    this.again = true;
   }
 
   /** Folds an ordinary notification into the hour's digest for its address: the notification itself is not sent, one digest is. */

@@ -530,7 +530,7 @@ export async function registerOps(app: FastifyInstance, deps: OpsDeps): Promise<
         const id = randomToken().slice(0, 16);
         for (const address of to) {
           try {
-            const delivery = await mail.enqueue(mailOf({ to: address, template: 'ops.oversight', data: { what, by: by.email, approvedBy: approver?.email ?? null, at, mode: config.fourEyes ? 'two-person' : 'single' }, key: `oversight:${id}:${address}`, category: 'security' }));
+            const delivery = await mail.enqueue(mailOf({ to: address, template: 'ops.oversight', data: { what, by: by.email, approvedBy: approver?.email ?? null, at, mode: config.fourEyes ? 'two-person' : 'single' }, key: `oversight:${id}:${address}`, category: 'security', ref: `oversight:${def.name}` }));
             if (delivery.state === 'failed') throw new Error('the notice could not be written out');
           } catch (error) {
             // Not swallowed quietly: on record, by name, so that a notice that was never queued can be found.

@@ -3146,3 +3146,37 @@ twoPerson('review 12: finishing an interrupted request repeats nothing: the comp
   assert.equal((await h.stores.ops.users.get(third.id))?.disabledAt, at);
   assert.equal((await audit('ops.staff.disable')).filter((entry) => entry.detail.request === disabled && entry.outcome === 'success').length, 1);
 });
+
+singlePerson('review 2: a flood of high-impact changes cannot starve anybody else’s security mail (oversight notices have their own count), and cannot bury a notice: beyond 20 in the hour to one address the rest come in digests that name every one, the first of each kind of action still by itself and at once', async () => {
+  // The smallest overall allowance the server accepts.
+  h = await harness({ fourEyes: false, opsOversightEmails: ['director@oversight.example'], mailGlobalPerHour: 50 });
+  await h.activate(AMIRA);
+  const admin = await staff();
+  const margin = (n: number) => ({ defaultPercent: `0.${String(10 + n).padStart(2, '0')}`, forwardPercent: '', overrides: '', tiers: '', tierCurrency: 'GBP' });
+  for (let n = 0; n < 55; n += 1) assert.equal((await admin.act('/ops/companies/co_northfield/margin', margin(n))).status, 303, String(n));
+  const director = () => mailsTo('director@oversight.example');
+  // Twenty by themselves, then ONE digest at once (the 21st); the others wait for the next digest, a few minutes on.
+  assert.equal(director().filter((message) => /a high-impact change was made/.test(message.subject)).length, 20);
+  assert.equal(director().filter((message) => /more high-impact changes were made/.test(message.subject)).length, 1);
+  // MEANWHILE, everybody else's security mail goes out: a client's "account locked" notice...
+  const locked = await h.notices.send({ id: 'usr_amira', email: AMIRA, name: 'Amira Shah' }, 'client', 'account_locked');
+  assert.equal(locked?.state, 'sent', 'a client’s security notice is not held back by what staff did');
+  // ...and the notice to a company's admin that somebody was given access (a NEW kind of action: its oversight notice goes by itself, at once).
+  assert.equal((await admin.act('/ops/users', { name: 'New Person', email: 'new@northfield.example', company1: 'co_northfield', role1: 'approver' })).status, 303);
+  assert.equal(mailsTo(AMIRA).filter((message) => /gave a person access/.test(message.text)).length, 1);
+  assert.match(director().at(-1)?.text ?? '', /What: Create client user New Person/);
+  assert.equal((await audit('system.mail.deferred')).filter((entry) => entry.detail.limit === 'global').length, 0, 'nothing waited for the overall allowance');
+  // The rest of the flood: one more email, a few minutes later, naming EVERY one of the remaining changes.
+  h.clock.advance(5 * 60_000 + 1000);
+  await h.mail.pump();
+  const digests = director().filter((message) => /more high-impact changes were made/.test(message.subject));
+  assert.equal(digests.length, 2);
+  assert.match(digests[1]?.subject ?? '', /^Global Connect ops: 34 more high-impact changes were made$/);
+  const named = [...director().map((message) => message.text).join('\n').matchAll(/What: Change the FX margin for company [^\n]* TO default (0\.\d\d)%/g)].map((match) => match[1]);
+  assert.deepEqual(named.sort(), Array.from({ length: 55 }, (_, n) => `0.${String(10 + n).padStart(2, '0')}`).sort(), 'every one of the 55 changes is named in an email to the oversight address');
+  assert.equal(director().length, 20 + 2 + 1, 'and the address got 23 emails, not 56');
+  for (const digest of digests) assert.doesNotMatch(digest.text, /https?:\/\//);
+  // Every one is on record and in the week's list as before.
+  assert.equal((await audit('ops.oversight')).length, 56);
+  assert.equal((await h.mail.summary()).deferred, 0);
+});
