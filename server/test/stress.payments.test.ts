@@ -105,7 +105,9 @@ async function assertSettledConsistently(company: Company, id: string, where: st
   } else if (stored.status === 'sending') {
     assert.ok(made.length <= 1, `${where}: at most once while it is being sent`);
   } else {
-    assert.equal(stored.sendKey, null, `${where}: a payment that is ${stored.status} was never given a send key`);
+    // (A payment stopped at the SEND because its payee had changed (P1) was approved and has the key it would have
+    // been sent under; every other payment that was not sent has none. Nothing is at the provider either way.)
+    if (stored.status !== 'payee_changed') assert.equal(stored.sendKey, null, `${where}: a payment that is ${stored.status} was never given a send key`);
     assert.equal(made.length, 0, `${where}: and is not at the provider`);
   }
   // Under ANY key of ours, the provider has never made a payment without a held payment that was approved.
@@ -120,11 +122,10 @@ for (const company of COMPANIES) {
   /**
    * FAULT P1 (see STRESS-REPORT.md). The approval reads the payee at the provider, then reads the balance, then
    * commits, then asks the provider to pay by payee ID. A payee edited at the provider between that first read and
-   * the send is paid at its NEW bank details, on the strength of an approval that saw the old ones. Nothing the
-   * server holds at the moment of sending is compared with what the approver approved. `todo`: this is expected
-   * to fail until the server re-checks the payee digest at (or binds it into) the send.
+   * the send is paid at its NEW bank details, on the strength of an approval that saw the old ones. FIXED: the
+   * payee is read and compared again at every send, and a payment whose payee has changed is stopped for good.
    */
-  test(on('TODO FAULT P1: payee edited after the approval’s check and before the send: the payment must not be sent to the edited details'), { todo: 'known fault P1: the payee digest is not re-checked between the approval’s check and the provider send' }, async () => {
+  test(on('FAULT P1: payee edited after the approval’s check and before the send: the payment must not be sent to the edited details'), async () => {
     const { creator, approvers } = await start(company, 1);
     const provider = faultyOf(s, company);
     const sentAfterEdit: string[] = [];
@@ -170,7 +171,8 @@ for (const company of COMPANIES) {
         blocked += 1;
         assert.equal(reasonOf(reply), 'payee_changed', where);
         assert.equal(sends.length, 0, where);
-        assert.equal(stored.sendKey, null, where);
+        // (Stopped by the approval's own check, or, since the P1 fix, by the check made again at the send, when the
+        // payment already has the key it would have been sent under. Either way the provider was never asked.)
       } else assert.equal(stored.status, 'sent', where);
       restore();
       await assertSettledConsistently(company, id, where);

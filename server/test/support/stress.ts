@@ -74,13 +74,14 @@ export const sleep = (ms: number): Promise<void> => new Promise((resolve) => set
  *   timeout_applied / timeout_unapplied   as the two above, reported as a timeout
  *   http_500       not carried out; the provider answers 500
  *   refused        not carried out; the provider answers 400 (a plain refusal)
+ *   refused_applied  the payment EXISTS at the provider under this key, and this request is answered 400 (refused as a duplicate)
  *   hang_applied / hang_unapplied   the answer never comes at all (the server process "died" waiting for it);
  *                  the request was, or was not, carried out
  */
 export interface Fault {
   delayTurns?: number;
   delayMs?: number;
-  outcome?: 'ok' | 'lost_response' | 'no_answer' | 'timeout_applied' | 'timeout_unapplied' | 'http_500' | 'refused' | 'hang_applied' | 'hang_unapplied';
+  outcome?: 'ok' | 'lost_response' | 'no_answer' | 'timeout_applied' | 'timeout_unapplied' | 'http_500' | 'refused' | 'refused_applied' | 'hang_applied' | 'hang_unapplied';
 }
 export interface Seen {
   seq: number;
@@ -136,6 +137,9 @@ async function faulted<R>(self: Faulty, request: { method: string; path: string 
       case 'http_500':
         return refusal(500);
       case 'refused':
+        return refusal(400);
+      case 'refused_applied':
+        await handle();
         return refusal(400);
       case 'hang_applied':
         await handle();

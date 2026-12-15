@@ -56,12 +56,11 @@ for (const mode of MODES) {
    * (`assertStaffRemovalAllowed`) and then acted on in a separate store operation. Two ops admins who remove each
    * other at the same moment each see the other still in place, and both removals go through: nobody is left who
    * can manage staff, companies or (in two-person mode) approve anything. Only where a store operation yields:
-   * the `inline` twin of each test holds, and is not a `todo`.
+   * the `inline` twin of each test held even before the fix.
    */
   for (const how of ['demote', 'disable'] as const) {
     test(
-      on(`${mode.storeLatency ? 'TODO FAULT O1: ' : ''}the only two ops admins ${how} each other at the same moment: an active ops admin is always left`),
-      mode.storeLatency ? { todo: 'known fault O1: the last-admin check and the change are not one transaction' } : {},
+      on(`${mode.storeLatency ? 'FAULT O1: ' : ''}the only two ops admins ${how} each other at the same moment: an active ops admin is always left`),
       async () => {
         const failures: string[] = [];
         for (const offset of mode.storeLatency ? [2, 1, 3] : [2]) {
@@ -94,7 +93,7 @@ for (const mode of MODES) {
    * check alone takes real time) still has the action carried out, in their name, after they were disabled.
    * Reproduces in both store modes.
    */
-  test(on('TODO FAULT O2: a member of staff disabled while their confirmed action is in flight does not get it carried out'), { todo: 'known fault O2: the actor is not re-checked when the action is applied' }, async () => {
+  test(on('FAULT O2: a member of staff disabled while their confirmed action is in flight does not get it carried out'), async () => {
     const carried: string[] = [];
     for (const delay of [3]) {
       let lastUpdate = 0;
@@ -148,7 +147,9 @@ for (const mode of MODES) {
     const fields = await ready(ada, link);
     const replies = await Promise.all(Array.from({ length: 12 }, (_, index) => afterTurns(index % 4, () => confirm(ada, link, fields))));
     assert.equal(replies.filter((reply) => reply.status === 303).length, 1, JSON.stringify(replies.map(said)));
-    assert.deepEqual([...new Set(replies.filter((reply) => reply.status !== 303).map((reply) => reply.status))], [409]);
+    // (This action asks for the password since the review: of twelve password checks at once, some are turned away as
+    // too many at once (429) before they reach the confirmation; the rest find it used (409). None is carried out.)
+    assert.ok(replies.every((reply) => [303, 409, 429].includes(reply.status)), JSON.stringify(replies.map(said)));
     await h.mail.pump();
     assert.equal(h.outbox.sent.filter((message) => message.to === AMIRA && /\/activate#code=/.test(message.text)).length, 1, 'one activation email');
     assert.equal((await audit('ops.client.activation_link')).filter((entry) => entry.outcome === 'success').length, 1);

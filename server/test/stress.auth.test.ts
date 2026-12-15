@@ -75,11 +75,10 @@ for (const mode of MODES) {
    * `Lockout.forgive` puts both counters back to what they were when that request began. Wrong guesses that were
    * counted in between are wiped with them, and so is a lock they started. Whoever holds a just-used code (it
    * stays recognisable for up to 90 seconds) and the password can send it alongside their guesses and is never
-   * locked. Reproduces only where a store operation yields (`latency`); the `inline` twin holds and is not a `todo`.
+   * locked. Reproduces only where a store operation yields (`latency`); the `inline` twin held even before the fix.
    */
   test(
-    on(`${mode.storeLatency ? 'TODO FAULT A1: ' : ''}wrong codes sent alongside an already-used code are still counted and still lock`),
-    mode.storeLatency ? { todo: 'known fault A1: Lockout.forgive restores a stale snapshot, wiping failures (and a lock) counted meanwhile' } : {},
+    on(`${mode.storeLatency ? 'FAULT A1: ' : ''}wrong codes sent alongside an already-used code are still counted and still lock`),
     async () => {
       const { secret } = await begin(mode.storeLatency);
       const threshold = h.config.lockoutThreshold;
@@ -109,11 +108,10 @@ for (const mode of MODES) {
    * Ten VALID second factors arriving together for one reset link therefore start a lock at the fifth; the five
    * turned away as "locked" are counted as wrong codes against the link, which withdraws it; the five let through
    * have by then spent their recovery codes, and find the link gone. Nobody's password is reset. Only where a store
-   * operation yields (`latency`), and only with ten or more at once; the `inline` twin holds and is not a `todo`.
+   * operation yields (`latency`), and only with ten or more at once; the `inline` twin held even before the fix.
    */
   test(
-    on(`${mode.storeLatency ? 'TODO NOTE R1: ' : ''}one password-reset link completed 10 times at once with 10 valid second factors still resets the password, once`),
-    mode.storeLatency ? { todo: 'known note R1: valid attempts are counted before they are checked; ten at once lock the account and withdraw the link' } : {},
+    on(`${mode.storeLatency ? 'NOTE R1: ' : ''}one password-reset link completed 10 times at once with 10 valid second factors still resets the password, once`),
     async () => {
       const { secret, recoveryCodes } = await begin(mode.storeLatency);
       const link = await resetLink();

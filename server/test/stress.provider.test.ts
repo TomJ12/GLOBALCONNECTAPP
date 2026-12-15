@@ -81,7 +81,7 @@ for (const company of COMPANIES) {
    * and is sent again later, by payee ID, with no look at the payee. If its bank details are edited at the
    * provider in between (minutes, or as long as the provider is unreachable), the re-send pays the new details.
    */
-  test(on('TODO FAULT P1: a payee edited while an approved payment is waiting to be re-sent: the re-send does not pay the edited details unseen'), { todo: 'known fault P1: no payee check at (re-)send' }, async () => {
+  test(on('FAULT P1: a payee edited while an approved payment is waiting to be re-sent: the re-send does not pay the edited details unseen'), async () => {
     s = await stressHarness();
     h = s.h;
     const { creator, approvers } = await team(h, company, 1, { admin: false });
@@ -108,7 +108,7 @@ for (const company of COMPANIES) {
    * It is only one payment because, and only if, the provider treats simultaneous requests with one key as one.
    */
   for (const storeLatency of [true, false]) {
-    test(on(`TODO FAULT P2 (${storeLatency ? 'latency' : 'inline'}): a payment whose send went unanswered is not asked for twice at the same moment by the sweep and by people asking again`), { todo: 'known fault P2: the in-flight guard in HeldPayments.send is checked before an await and set after it' }, async () => {
+    test(on(`FAULT P2 (${storeLatency ? 'latency' : 'inline'}): a payment whose send went unanswered is not asked for twice at the same moment by the sweep and by people asking again`), async () => {
       s = await stressHarness({}, { storeLatency });
       h = s.h;
       const { creator, approvers } = await team(h, company, 1, { admin: false });
@@ -133,14 +133,14 @@ for (const company of COMPANIES) {
   }
 
   /**
-   * FAULT P2, what it can cost. The mocks answer a second request under a used key with the first payment. A
-   * provider may instead REFUSE the second of two simultaneous requests under one key as a duplicate (not
-   * verified against either real provider). The mock here is told to do that to the one of two SIMULTANEOUS
-   * requests that reaches it second. If that one belongs to the sender that recorded its attempt first (and no
-   * earlier attempt is on record: the server had stopped between the approval and the first send), the refusal
-   * is taken as final: the payment is called FAILED, its creator is told so, and the provider has made it.
+   * FAULT P2, what it could cost (FIXED; this test was rewritten with the fix). It used to make two sends overlap and
+   * have the provider refuse one of them as a duplicate. Two sends of one payment can no longer be at the provider at
+   * the same moment in one server (the first claims the payment before it waits for anything), so that cannot be staged
+   * any more; this now shows both halves of the fix. Three sweeps at once make ONE request. And a refusal of the only
+   * attempt on record is not believed until the provider has been asked, by the key, whether the payment exists: here
+   * it does (as when another process made it), and the payment is called SENT, not failed.
    */
-  test(on('TODO FAULT P2: two simultaneous sends of one payment, one of them refused by the provider as a duplicate: the payment the provider made is not called failed'), { todo: 'known fault P2: a refusal of one of two simultaneous sends is taken as final' }, async () => {
+  test(on('FAULT P2: three sweeps at once send a payment once; and when the provider refuses that one request although the payment exists under its key, the payment is not called failed'), async () => {
     let crash = true;
     s = await stressHarness({}, { beforeSend: () => void (crash && dies()) });
     h = s.h;
@@ -151,15 +151,14 @@ for (const company of COMPANIES) {
     assert.deepEqual([(await record(id)).status, (await record(id)).attempts], ['sending', []]);
     crash = false;
     h.clock.advance(31_000);
-    // The second sender's request reaches the provider first and takes a while to be carried out; the first sender's
-    // request arrives while it is, and is refused at once as a duplicate.
     let creates = 0;
-    provider.plan = (request) => (isPaymentCreate(request) ? ((creates += 1) === 1 ? { outcome: 'refused' } : { delayTurns: 8 }) : null);
-    await Promise.all([h.held.sweep(), h.held.sweep()]);
+    provider.plan = (request) => (isPaymentCreate(request) ? ((creates += 1), { delayTurns: 8, outcome: 'refused_applied' }) : null);
+    await Promise.all([h.held.sweep(), h.held.sweep(), h.held.sweep()]);
     provider.plan = null;
     const stored = await record(id);
     const made = providerPayments(h, company).length;
-    assert.equal(creates, 2, 'two requests were made at once (otherwise this test showed nothing)');
+    assert.equal(creates, 1, 'one request, however many sweeps');
+    assert.deepEqual(provider.overlaps, []);
     assert.deepEqual([stored.status, made], ['sent', 1], `the provider made ${made} payment(s); the server calls it "${stored.status}" and shows the creator "${(await shown(creator, id))?.status ?? 'nothing held'}"; attempts ${JSON.stringify(stored.attempts)}`);
   });
 }
