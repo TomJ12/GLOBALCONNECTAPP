@@ -68,7 +68,10 @@ const closeAttempt = (attempts: Attempt[] | undefined, outcome: Attempt['outcome
   return list;
 };
 /** True when some attempt to send it went unanswered: its outcome is being checked. */
-export const outcomeUnknown = (record: HeldPaymentRecord): boolean => record.status === 'sending' && (Boolean(record.unconfirmedSince) || (record.attempts ?? []).some((item) => item.outcome === 'unknown' || item.outcome === 'refused'));
+export const outcomeUnknown = (record: HeldPaymentRecord): boolean =>
+  record.status === 'sending' && (Boolean(record.unconfirmedSince) || Boolean(record.unreadableSince) || (record.attempts ?? []).some((item) => item.outcome === 'unknown' || item.outcome === 'refused' || item.outcome === 'not_attempted'));
+/** The attempts that could have REACHED the provider (one that was not made because the payee could not be read did not). */
+const reached = (attempts: Attempt[] | undefined): Attempt[] => (attempts ?? []).filter((item) => item.outcome !== 'not_attempted');
 /** Closed held payments stay in the payments list this long. */
 const SHOWN_MS = 30 * 24 * 60 * 60_000;
 
@@ -566,7 +569,7 @@ export class HeldPayments {
       [],
       (current, context) => {
         company = context.company;
-        return current.status === 'sending' ? { ...current, status, statusAt: at, providerPaymentId: made?.id ?? null, note, mismatch, attempts: closeAttempt(current.attempts, status === 'sent' ? 'sent' : 'refused', note), unconfirmedSince: null } : null;
+        return current.status === 'sending' ? { ...current, status, statusAt: at, providerPaymentId: made?.id ?? null, note, mismatch, attempts: closeAttempt(current.attempts, status === 'sent' ? 'sent' : 'refused', note), unconfirmedSince: null, unreadableSince: null } : null;
       },
       (stored) => [
         this.entry('system.payment.send_outcome', status === 'sent' ? 'success' : 'failure', SYSTEM, source, stored, company, { outcome: status, attempts: String(stored.attempts?.length ?? 0), ...(note ? { reason: note } : {}) }),
@@ -615,7 +618,7 @@ export class HeldPayments {
     const reason = payee === null ? 'payee_removed' : 'payee_changed';
     const note = payee === null ? 'payee removed' : 'payee details changed';
     const fields: Record<string, string> = payee === null ? {} : { fields: this.changedFields(started, payee.fields) };
-    const earlier = (started.attempts ?? []).slice(0, -1);
+    const earlier = reached((started.attempts ?? []).slice(0, -1));
     let company: CompanyRecord | null = null;
     const saved = await this.deps.stores.payments.update(
       started.id,
@@ -625,8 +628,8 @@ export class HeldPayments {
         if (current.status !== 'sending') return null;
         const attempts = closeAttempt(current.attempts, 'refused', reason);
         return earlier.length === 0
-          ? { ...current, status: 'payee_changed', statusAt: at, note, attempts, unconfirmedSince: null }
-          : { ...current, attempts, unconfirmedSince: current.unconfirmedSince ?? at, refusal: reason };
+          ? { ...current, status: 'payee_changed', statusAt: at, note, attempts, unconfirmedSince: null, unreadableSince: null }
+          : { ...current, attempts, unconfirmedSince: current.unconfirmedSince ?? at, refusal: reason, unreadableSince: null };
       },
       (stored) => [
         this.entry('system.payment.blocked', 'success', SYSTEM, source, stored, company, { reason, at: 'send', ...fields, ...(earlier.length > 0 ? { note: 'not sent again; an earlier attempt was never answered and may still be made as approved: being checked by key' } : {}) }),
@@ -650,10 +653,31 @@ export class HeldPayments {
     try {
       payee = await this.digest(target, record.payee.id);
     } catch {
-      // Could not look: nothing is sent, and nothing was attempted. It is looked at again later.
-      return (await this.deps.stores.payments.update(record.id, [], (current) => (current.status === 'sending' && current.attempts?.at(-1)?.outcome === 'started' ? { ...current, attempts: current.attempts.slice(0, -1) } : null))) ?? record;
+      // COULD NOT LOOK: nothing is sent. That is ON RECORD (the attempt is closed as not made, with why, and the audit
+      // log has it), and the payment is shown as being checked from this first failure. It is tried again later; if
+      // the payee still cannot be read when the reconciliation window has passed, the payment is closed as failed
+      // (the provider was looked up by the payment's key before each try and never had it), so it does not stay
+      // "being sent" for ever and stops holding up anything that waits for it.
+      const since = record.unreadableSince ?? at;
+      let company: CompanyRecord | null = null;
+      const noted = await this.deps.stores.payments.update(
+        record.id,
+        [],
+        (current, context) => {
+          company = context.company;
+          return current.status === 'sending' ? { ...current, attempts: closeAttempt(current.attempts, 'not_attempted', 'payee could not be read'), unreadableSince: current.unreadableSince ?? at } : null;
+        },
+        (stored) => this.entry('system.payment.send_outcome', 'failure', SYSTEM, source, stored, company, { outcome: 'not_attempted', reason: 'payee could not be read', attempts: String(stored.attempts?.length ?? 0), note: 'not attempted: the payee could not be read from the provider, so nothing was sent; it will be tried again' }),
+      );
+      if (!noted) return (await this.deps.stores.payments.get(record.id)) ?? record;
+      const waited = at - since;
+      if (waited < this.deps.config.paymentReconcileMs) return noted;
+      const everAsked = reached(noted.attempts).length > 0;
+      return await this.finish(noted, 'failed', source, null, `not sent: the payee could not be read from the provider in ${Math.round(waited / 3_600_000)} hours of trying${everAsked ? '; an earlier attempt went unanswered, and the provider has no payment under its key' : ', so the provider was never asked to make it'}`);
     }
     if ((payee?.digest ?? null) !== record.payeeDigest) return this.blockAtSend(started, source, payee);
+    // (The payee could be read again: a payment that was waiting for that is no longer.)
+    if (record.unreadableSince) await this.deps.stores.payments.update(record.id, [], (current) => (current.status === 'sending' && current.unreadableSince ? { ...current, unreadableSince: null } : null));
     try {
       const payment = await this.deps.withProvider(target, (provider) =>
         provider.createPayment({ beneficiaryId: record.payee.id, amount: record.amount, currency: record.currency as Payment['currency'], reference: record.reference, reason: record.reason, idempotencyKey: sendKey }),
@@ -661,7 +685,7 @@ export class HeldPayments {
       return await this.finish(started, 'sent', source, payment, null);
     } catch (error) {
       const kind = isProviderError(error) ? error.kind : 'error';
-      const earlier = (started.attempts ?? []).slice(0, -1);
+      const earlier = reached((started.attempts ?? []).slice(0, -1));
       if (isProviderError(error) && REFUSALS.includes(error.kind)) {
         // A plain refusal (not enough money, details not accepted) of the first and only attempt. Before that is
         // taken as "the provider did not make the payment", the provider is asked for it by its key: a refusal
@@ -675,18 +699,20 @@ export class HeldPayments {
           }
           if (made) return await this.finish(started, 'sent', source, made, null);
           if (made === null) return await this.finish(started, 'failed', source, null, kind);
-          // (Could not look: not called failed on a refusal alone. Unconfirmed, as below.)
+          // (Could not look: not called failed on a refusal alone. Being checked, as below; but as this refusal answered
+          // the only attempt there is, the first look-up that works settles it: found is sent, not there is failed.)
         }
-        // Refused NOW, but an earlier attempt was never answered. Not failed: outcome being checked.
+        const alone = earlier.length === 0;
+        // Refused NOW, but an earlier attempt was never answered (or the look-up by key could not be made). Not failed: outcome being checked.
         let company: CompanyRecord | null = null;
         const held = await this.deps.stores.payments.update(
           record.id,
           [],
           (current, context) => {
             company = context.company;
-            return current.status === 'sending' ? { ...current, attempts: closeAttempt(current.attempts, 'refused', kind), unconfirmedSince: current.unconfirmedSince ?? at, refusal: kind } : null;
+            return current.status === 'sending' ? { ...current, attempts: closeAttempt(current.attempts, 'refused', kind), unconfirmedSince: current.unconfirmedSince ?? at, refusal: kind, refusalAlone: alone } : null;
           },
-          (stored) => this.entry('system.payment.send_outcome', 'failure', SYSTEM, source, stored, company, { outcome: 'unconfirmed', reason: kind, attempts: String(stored.attempts?.length ?? 0), note: 'refused, but an earlier attempt was never answered and may still be made: being checked by key' }),
+          (stored) => this.entry('system.payment.send_outcome', 'failure', SYSTEM, source, stored, company, { outcome: 'unconfirmed', reason: kind, attempts: String(stored.attempts?.length ?? 0), note: alone ? 'refused; the provider could not then be asked whether it has the payment under its key: being checked by key' : 'refused, but an earlier attempt was never answered and may still be made: being checked by key' }),
         );
         return held ?? started;
       }
@@ -734,6 +760,8 @@ export class HeldPayments {
       if (found) return await this.finish(record, 'sent', source, found, null);
       if (record.unconfirmedSince) {
         const waited = this.deps.now() - record.unconfirmedSince;
+        // The refusal answered the only attempt there was, and the provider now says it has no such payment: failed, at once.
+        if (record.refusalAlone) return await this.finish(record, 'failed', source, null, record.refusal ?? 'refused');
         if (waited < this.deps.config.paymentReconcileMs) return record;
         return await this.finish(record, 'failed', source, null, `${record.refusal ?? 'refused'}; not found at the provider under its key in ${Math.round(waited / 3_600_000)} hours of checking`);
       }

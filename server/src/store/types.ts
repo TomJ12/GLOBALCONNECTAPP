@@ -472,7 +472,15 @@ export interface HeldPaymentRecord {
    * Every time the provider was asked to make this payment, newest last (the last 20). `started` is written BEFORE
    * the provider is asked: an attempt still `started` after a crash is one whose outcome is not known.
    */
-  attempts?: { at: number; outcome: 'started' | 'sent' | 'refused' | 'unknown'; reason?: string }[];
+  attempts?: { at: number; outcome: 'started' | 'sent' | 'refused' | 'unknown' | 'not_attempted'; reason?: string }[];
+  /**
+   * Set while the payee cannot be READ from the provider at the moment of sending (so nothing is sent): since when.
+   * Cleared by a send that could read it. Once the reconciliation window has passed like this the payment is
+   * closed as failed; until then it is shown as being checked. (`not_attempted` attempts: the provider was not asked.)
+   */
+  unreadableSince?: number | null;
+  /** The refusal being checked answered the ONLY attempt that reached the provider: once the provider says it has no such payment, it has failed. */
+  refusalAlone?: boolean;
   /**
    * Set when the provider REFUSED an attempt after an earlier attempt's outcome was not known. The refusal proves
    * nothing about the earlier attempt, which may still land: the payment stays `sending`, is only looked up by its
