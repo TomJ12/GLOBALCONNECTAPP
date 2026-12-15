@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { afterEach, test } from 'node:test';
 
-import { assertStaffRemovalAllowed, CONFIRM_TTL_MS, OpsError } from '../src/ops/console';
+import { assertAnotherAdmin, assertStaffRemovalAllowed, CONFIRM_TTL_MS, OpsError } from '../src/ops/console';
 import { StoreConflict, type OpsRole } from '../src/store/types';
 import { loadConfig, opsModeLine } from '../src/config';
 import { ADMIN_TOKEN, AMIRA, BEN, DANA, harness as baseHarness, PASSWORD, TEST_DATA_KEY, type Harness, confirmed, confirmTokenOf, OPS_PASSWORD } from './helpers';
@@ -153,7 +153,7 @@ async function activateClient(email: string, password = PASSWORD) {
 
 /** One staff member asks, a different one approves. Returns the approver's reply and the request id. */
 /** Approving these asks the approver for their password again: staff management, company create and re-point, a change of a company's payment-approval rule, client authenticator reset. */
-const PASSWORD_APPROVALS = ['ops.staff.invite', 'ops.staff.role', 'ops.staff.disable', 'ops.staff.enable', 'ops.staff.activation_link', 'ops.staff.unlock', 'ops.staff.reset_authenticator', 'ops.company.create', 'ops.company.edit', 'ops.company.approvals', 'ops.company.margin', 'ops.client.reset_authenticator'];
+const PASSWORD_APPROVALS = ['ops.staff.invite', 'ops.staff.role', 'ops.staff.disable', 'ops.staff.enable', 'ops.staff.activation_link', 'ops.staff.unlock', 'ops.staff.reset_authenticator', 'ops.company.create', 'ops.company.edit', 'ops.company.approvals', 'ops.company.margin', 'ops.client.reset_authenticator', 'ops.client.create', 'ops.client.membership.set', 'ops.client.activation_link'];
 
 async function fourEyes(requester: Staff, approver: Staff, url: string, form: Record<string, string> = {}) {
   const asked = await requester.act(url, form);
@@ -254,7 +254,7 @@ test('ops cookie: over https it is __Host-, Secure, with HSTS; a recovery code s
   assert.equal((await new Browser().get('/ops/login')).headers['strict-transport-security'], undefined);
 });
 
-twoPerson('ops: roles. ops manages clients but not staff or company mappings, and cannot approve them; ops_admin does', async () => {
+test('ops: roles. ops manages clients but not staff or company mappings, and cannot approve them; ops_admin does', async () => {
   h = await harness();
   const { admin, second: olu } = await adminAndOps();
   assert.equal((await olu.browser.get('/ops/staff')).status, 403);
@@ -283,7 +283,8 @@ twoPerson('ops: roles. ops manages clients but not staff or company mappings, an
   // A refused action is logged against what it was aimed at.
   assert.ok(refused.some((entry) => entry.action === 'ops.company.edit' && entry.target?.id === 'co_castlebrook'));
 
-  // N3: an ops USER cannot be the second pair of eyes for staff management or for a company's mapping.
+  // N3 (two-person mode): an ops USER cannot be the second pair of eyes for staff management or for a company's mapping.
+  if (!SINGLE) {
   const boss = await staff('boss@globalconnect.example', 'ops_admin');
   const requests: string[] = [];
   for (const [url, form] of [
@@ -316,17 +317,17 @@ twoPerson('ops: roles. ops manages clients but not staff or company mappings, an
   assert.equal((await boss.act(`/ops/approvals/${requests[5]}/approve`)).status, 303);
   assert.equal((await h.stores.directory.listCompanies()).length, 3);
   assert.equal((await boss.act(`/ops/approvals/${requests[2]}/approve`)).status, 403);
+  }
 
-  // What an ops user CAN do: act on clients, and ask for a rename, which any other staff member may approve.
+  // What an ops user CAN do: act on clients, and rename a company (in two-person mode: ask for it, and any other staff member may approve).
   assert.equal((await olu.act('/ops/users/usr_ben/disable')).status, 303);
-  const rename = await olu.act('/ops/companies/co_northfield', { name: 'Northfield Trading Limited', provider: 'provider-a', providerAccountId: 'sample-account-0001', providerContactId: 'sample-contact-0001' });
-  assert.match(rename.location, /^\/ops\/approvals\//);
-  assert.equal((await h.stores.directory.getCompany('co_northfield'))?.name, 'Northfield Trading Ltd');
-  assert.equal((await admin.act(`/ops/approvals/${idOf(rename.location)}/approve`)).status, 303);
+  await fourEyes(olu, admin, '/ops/companies/co_northfield', { name: 'Northfield Trading Limited', provider: 'provider-a', providerAccountId: 'sample-account-0001', providerContactId: 'sample-contact-0001' });
   assert.equal((await h.stores.directory.getCompany('co_northfield'))?.name, 'Northfield Trading Limited');
+  // The pages that are for ops admins only are refused to an ops user, in either mode.
+  for (const path of ['/ops/staff', `/ops/staff/${admin.id}`, '/ops/companies/new', '/ops/revenue', '/ops/revenue.csv']) assert.equal((await olu.browser.get(path)).status, 403, path);
 });
 
-twoPerson('ops: every action needs its confirmation (bound to session, action and payload, once), never a code, and is written to the audit log', async () => {
+test('ops: every action needs its confirmation (bound to session, action and payload, once), never a code, and is written to the audit log', async () => {
   h = await harness();
   await h.activate(AMIRA);
   const { admin, second } = await pair();
@@ -335,10 +336,17 @@ twoPerson('ops: every action needs its confirmation (bound to session, action an
   const ben = (await h.stores.directory.findUserByEmail(BEN))?.id as string;
   const location = (reply: { location: string }) => idOf(reply.location);
   // Three requests waiting: two made by the second staff member (to approve and to reject), one by the admin (to cancel).
-  const toApprove = location(await second.act('/ops/users/usr_dana/activation-link'));
-  const toReject = location(await second.act('/ops/users/usr_dana/memberships', { companyId: 'co_northfield', role: 'creator' }));
-  const toCancel = location(await admin.act('/ops/users/usr_dana/memberships', { companyId: 'co_castlebrook', role: 'creator' }));
+  // (In single-person mode nothing makes a request any more; these are requests LEFT OVER from two-person mode, which
+  // the member of staff who made one carries out or cancels, and anyone else rejects.)
+  const leftover = async (id: string, by: Staff, action: string, params: Record<string, string>, summary: string): Promise<string> => {
+    await h.stores.ops.approvals.put(id, { id, action, params, summary, warnings: [], target: { type: 'client', id: 'usr_dana', label: DANA }, requestedBy: { id: by.id, email: by.email }, requestedAt: h.clock.now, expiresAt: h.clock.now + 23 * 60 * 60_000, status: 'pending', decidedBy: null, decidedAt: null });
+    return id;
+  };
+  const toApprove = SINGLE ? await leftover('req_left_approve', admin, 'client.activation_link', { id: 'usr_dana' }, 'Email an activation link to client Dana') : location(await second.act('/ops/users/usr_dana/activation-link'));
+  const toReject = SINGLE ? await leftover('req_left_reject', second, 'client.membership.set', { id: 'usr_dana', companyId: 'co_northfield', role: 'creator' }, 'Change a role') : location(await second.act('/ops/users/usr_dana/memberships', { companyId: 'co_northfield', role: 'creator' }));
+  const toCancel = SINGLE ? await leftover('req_left_cancel', admin, 'client.membership.set', { id: 'usr_dana', companyId: 'co_castlebrook', role: 'creator' }, 'Change a role') : location(await admin.act('/ops/users/usr_dana/memberships', { companyId: 'co_castlebrook', role: 'creator' }));
   assert.ok(toApprove && toReject && toCancel);
+  const askedForPassword: string[] = [];
 
   // (Finishing or closing an interrupted request needs one that was interrupted: those two have their own test.)
   const actions = h.opsRoutes.filter((route) => route.method === 'POST' && !/^\/ops\/(login|logout|activate|forgot|reset)/.test(route.url) && !/\/(resume|abandon)$/.test(route.url) && !/authenticator-resets/.test(route.url));
@@ -395,6 +403,7 @@ twoPerson('ops: every action needs its confirmation (bound to session, action an
     assert.match(mine.token, /^\d+\.[\w-]+\.[\w-]+$/);
     assert.ok(mine.body.includes(`action="${url}"`) && /<button[^>]*>Confirm<\/button><a class="button quiet" href="\/ops\/[^"]*">Cancel<\/a>/.test(mine.body), route.url);
     const password: Record<string, string> = /name="password"/.test(mine.body) ? { password: OPS_PASSWORD } : {};
+    if (password.password) askedForPassword.push(route.url);
     const [expires, nonce, signature] = mine.token.split('.') as [string, string, string];
     const refused: [string, Record<string, string>][] = [
       ['a made-up token', { ...form, _confirm: `${expires}.${nonce}.${'A'.repeat(signature.length)}` }],
@@ -433,9 +442,12 @@ twoPerson('ops: every action needs its confirmation (bound to session, action an
     const reply = await admin.act(urlOf(route.url), formOf(route.url, n));
     assert.equal(reply.status, 303, `${route.url} -> ${reply.status} ${reply.body.slice(-400)}`);
     const entries = await done();
-    assert.equal(entries.length, before + (route.url.endsWith('/approve') ? 3 : 1), route.url); // approving: the decision, the change itself, and its completion
+    if (!SINGLE) assert.equal(entries.length, before + (route.url.endsWith('/approve') ? 3 : 1), route.url); // approving: the decision, the change itself, and its completion
+    assert.ok(entries.length > before, route.url);
     assert.equal(entries[0]?.source, '127.0.0.1');
-    assert.equal(entries[0]?.detail.confirmed, 'yes', `${route.url}: the entry says it was confirmed`);
+    assert.ok(entries.slice(0, entries.length - before).some((entry) => entry.detail.confirmed === 'yes'), `${route.url}: the entry says it was confirmed`);
+    // SINGLE-PERSON MODE: done at once by the one person; no request was made by any action.
+    if (SINGLE) assert.doesNotMatch(reply.location, /^\/ops\/approvals\/req_(?!left_)/, route.url);
     if (!route.url.startsWith('/ops/approvals') && reply.location.startsWith('/ops/approvals/')) {
       // Nothing happened yet: only a request exists.
       assert.equal(entries[0]?.action, 'ops.approval.request');
@@ -455,7 +467,16 @@ twoPerson('ops: every action needs its confirmation (bound to session, action an
       viaApproval.push(carriedOut?.action ?? '');
     }
   }
-  assert.deepEqual(viaApproval.sort(), [
+  // SINGLE-PERSON MODE: which confirmation pages asked the one person for their password. Exactly these.
+  if (SINGLE) {
+    assert.deepEqual(askedForPassword.sort(), [
+      '/ops/approvals/:id/approve', '/ops/companies', '/ops/companies/:id', '/ops/companies/:id/approvals',
+      '/ops/staff', '/ops/staff/:id/activation-link', '/ops/staff/:id/disable', '/ops/staff/:id/enable', '/ops/staff/:id/reset-authenticator', '/ops/staff/:id/role', '/ops/staff/:id/unlock',
+      '/ops/users', '/ops/users/:id/activation-link', '/ops/users/:id/memberships', '/ops/users/:id/reset-authenticator',
+    ]);
+    assert.deepEqual((await h.stores.ops.approvals.list()).map((item) => item.id).sort(), ['req_left_approve', 'req_left_cancel', 'req_left_reject']);
+  }
+  if (!SINGLE) assert.deepEqual(viaApproval.sort(), [
     'ops.client.activation_link', 'ops.client.create', 'ops.client.enable', 'ops.client.membership.set', 'ops.client.reset_authenticator', 'ops.company.approvals', 'ops.company.create', 'ops.company.edit', 'ops.company.margin', 'ops.company.reactivate',
     'ops.staff.activation_link', 'ops.staff.disable', 'ops.staff.enable', 'ops.staff.invite', 'ops.staff.reset_authenticator', 'ops.staff.role', 'ops.staff.unlock',
   ]);
@@ -472,7 +493,7 @@ twoPerson('ops: every action needs its confirmation (bound to session, action an
   assert.equal(refusal?.target?.label, BEN);
 });
 
-twoPerson('ops: CSRF. A post without the field, with a wrong field or from another site is refused; the pre-login anchor is the server\'s own', async () => {
+test('ops: CSRF. A post without the field, with a wrong field or from another site is refused; the pre-login anchor is the server\'s own', async () => {
   h = await harness();
   const { admin, second: other } = await pair();
   const form = { name: 'Tideway Ltd', provider: 'provider-b', providerAccountId: 'S00002' };
@@ -508,7 +529,8 @@ twoPerson('ops: CSRF. A post without the field, with a wrong field or from anoth
   const token = confirmTokenOf(shown.body) as string;
   assert.equal((await fresh.browser.request('POST', '/ops/companies', { ...form, _confirm: token })).status, 403, 'a confirmation token without the CSRF field');
   assert.equal((await fresh.browser.post('/ops/companies', { ...form, _confirm: token }, { 'sec-fetch-site': 'cross-site' })).status, 403, 'a confirmation token from another site');
-  assert.equal((await fresh.browser.post('/ops/companies', { ...form, _confirm: token }, { 'sec-fetch-site': 'same-origin' })).status, 303);
+  // (In single-person mode the person who creates a company types their password on its confirmation page.)
+  assert.equal((await fresh.browser.post('/ops/companies', { ...form, _confirm: token, ...(/name="password"/.test(shown.body) ? { password: OPS_PASSWORD } : {}) }, { 'sec-fetch-site': 'same-origin' })).status, 303);
   assert.equal((await fresh.browser.post('/ops/logout')).status, 303);
   assert.equal((await fresh.browser.get('/ops/users')).status, 303);
   assert.equal((await audit('ops.sign_out')).length, 1);
@@ -550,7 +572,7 @@ test('separation: a client session never works on /ops and an ops session never 
   assert.equal((await admin.browser.get('/ops/users')).status, 200);
 });
 
-twoPerson('ops: an admin cannot demote, disable or reset themselves, and the last active admin cannot be removed', async () => {
+test('ops: an admin cannot demote, disable or reset themselves, and the last active admin cannot be removed', async () => {
   h = await harness();
   const { admin, second } = await adminAndOps();
   assert.equal((await admin.act(`/ops/staff/${admin.id}/role`, { role: 'ops' })).status, 403);
@@ -572,28 +594,48 @@ twoPerson('ops: an admin cannot demote, disable or reset themselves, and the las
   // With a second active admin, one can ask for the other to be disabled; a third person approves.
   const boss = await staff('boss@globalconnect.example', 'ops_admin');
   await assert.doesNotReject(assertStaffRemovalAllowed(h.stores, boss.id, target));
+  // An ops USER cannot disable staff, in either mode.
+  assert.equal((await second.act(`/ops/staff/${admin.id}/disable`)).status, 403);
   const asked = await boss.act(`/ops/staff/${admin.id}/disable`);
-  const request = idOf(asked.location);
-  // The person the request is about cannot approve it, and nor can the person who made it.
-  assert.equal((await admin.act(`/ops/approvals/${request}/approve`)).status, 403);
-  assert.equal((await boss.act(`/ops/approvals/${request}/approve`)).status, 403);
-  assert.equal((await h.stores.ops.users.get(admin.id))?.disabledAt, null);
-  // ...and nor can an ops user: disabling staff needs a second ops ADMIN.
-  assert.equal((await second.act(`/ops/approvals/${request}/approve`)).status, 403);
-  const fourth = await staff('fourth@globalconnect.example', 'ops_admin');
-  assert.equal((await fourth.act(`/ops/approvals/${request}/approve`)).status, 303);
+  if (SINGLE) {
+    // SINGLE-PERSON MODE: boss, an ops admin, has done it alone (with their password).
+    assert.equal(asked.status, 303);
+  } else {
+    const request = idOf(asked.location);
+    // The person the request is about cannot approve it, and nor can the person who made it.
+    assert.equal((await admin.act(`/ops/approvals/${request}/approve`)).status, 403);
+    assert.equal((await boss.act(`/ops/approvals/${request}/approve`)).status, 403);
+    assert.equal((await h.stores.ops.users.get(admin.id))?.disabledAt, null);
+    // ...and nor can an ops user: disabling staff needs a second ops ADMIN.
+    assert.equal((await second.act(`/ops/approvals/${request}/approve`)).status, 403);
+    const fourth = await staff('fourth@globalconnect.example', 'ops_admin');
+    assert.equal((await fourth.act(`/ops/approvals/${request}/approve`)).status, 303);
+    assert.equal((await h.stores.ops.users.update(fourth.id, (user) => ({ ...user, disabledAt: 1 })))?.disabledAt, 1);
+  }
+  assert.ok((await h.stores.ops.users.get(admin.id))?.disabledAt);
   assert.equal((await admin.browser.get('/ops/staff')).status, 303, 'disabling ends the staff session');
   assert.equal((await signIn(new Browser(), admin.email, admin.secret)).status, 400, 'a disabled staff member cannot sign in');
   // Now boss is the last active admin: a request to demote boss cannot even be made by boss.
   assert.equal((await boss.act(`/ops/staff/${boss.id}/role`, { role: 'ops' })).status, 403);
+  // THE LAST ACTIVE ADMIN CANNOT BE REMOVED BY ANYBODY, in the transaction that would do it: a second admin who is
+  // then disabled out from under the check (as a simultaneous removal would) leaves the first one protected.
+  const other = await staff('other.admin@globalconnect.example', 'ops_admin');
+  await assert.rejects(
+    h.stores.ops.users.update(boss.id, (current, everyone) => {
+      assertAnotherAdmin(current, everyone().map((user) => (user.id === other.id ? { ...user, disabledAt: 1 } : user)));
+      return { ...current, disabledAt: 1 };
+    }),
+    (error: unknown) => error instanceof OpsError && error.reason === 'last_admin',
+  );
+  assert.equal((await h.stores.ops.users.get(boss.id))?.disabledAt, null, 'a refusal inside the transaction changes nothing');
 });
 
-twoPerson('ops: company and client set up with approval; the link goes by email only; the client sees only that company; reset kills old credentials', async () => {
+test('ops: company and client set up with approval; the link goes by email only; the client sees only that company; reset kills old credentials', async () => {
   h = await harness();
   const { admin, second } = await pair();
   const company = await fourEyes(admin, second, '/ops/companies', { name: 'Tideway Ltd', provider: 'provider-b', providerAccountId: 'S00002' });
   const companyId = (await h.stores.directory.listCompanies()).find((item) => item.name === 'Tideway Ltd')?.id as string;
-  assert.equal(company.record?.status, 'approved');
+  if (!SINGLE) assert.equal(company.record?.status, 'approved');
   await fourEyes(second, admin, '/ops/users', { name: 'Chidi Eze', email: 'Chidi@Tideway.example', company1: companyId, role1: 'admin' });
   const userId = (await h.stores.directory.findUserByEmail('chidi@tideway.example'))?.id as string;
   assert.match((await admin.browser.get(`/ops/users/${userId}`)).body, /<dt>Activated<\/dt><dd>No<\/dd>/);
@@ -606,8 +648,9 @@ twoPerson('ops: company and client set up with approval; the link goes by email 
   const first = await fourEyes(admin, second, `/ops/users/${userId}/activation-link`);
   assert.deepEqual(h.outbox.sent.map((message) => message.to), ['chidi@tideway.example']);
   const firstCode = h.mailedCode('chidi@tideway.example');
-  const shown = (await second.browser.get(`/ops/approvals/${first.id}`)).body;
-  assert.match(shown, /An activation email was sent to c…@tideway\.example/);
+  // Where it went is said to staff (masked), never the link: on the request in two-person mode, on the person's page in single-person mode.
+  const shown = (await second.browser.get(SINGLE ? first.approved.location : `/ops/approvals/${first.id}`)).body;
+  assert.match(shown, SINGLE ? /An activation email was sent to the address on file\. The link is not shown to staff\./ : /An activation email was sent to c…@tideway\.example/);
   assert.match(shown, /not shown to staff/);
   await fourEyes(second, admin, `/ops/users/${userId}/activation-link`);
   assert.notEqual(h.mailedCode('chidi@tideway.example'), firstCode);
@@ -631,12 +674,22 @@ twoPerson('ops: company and client set up with approval; the link goes by email 
 
   // Reset needs the identity-verification text, and then a second person who is shown it.
   assert.equal((await admin.act(`/ops/users/${userId}/reset-authenticator`, { verification: '' })).status, 400);
+  if (SINGLE) {
+    // The one member of staff reads the same on the confirmation page, and types their password.
+    const page = await admin.browser.post(`/ops/users/${userId}/reset-authenticator`, { verification: 'Video call, passport checked against KYC file' });
+    assert.match(page.body, /ends their \d+ active sessions?/);
+    assert.match(page.body, /type="password" name="password"/);
+    assert.equal((await h.call('GET', '/v1/balances', { token: login.json.token })).status, 200, 'the confirmation page alone changes nothing');
+    assert.equal((await admin.act(`/ops/users/${userId}/reset-authenticator`, { verification: 'Video call, passport checked against KYC file' })).status, 303);
+    assert.equal((await audit('ops.client.reset_authenticator')).find((entry) => entry.outcome === 'success')?.detail.identityVerification, 'Video call, passport checked against KYC file');
+  } else {
   const asked = await admin.act(`/ops/users/${userId}/reset-authenticator`, { verification: 'Video call, passport checked against KYC file' });
   assert.equal((await h.call('GET', '/v1/balances', { token: login.json.token })).status, 200, 'a request alone changes nothing');
   const detail = (await second.browser.get(`/ops/approvals/${idOf(asked.location)}`)).body;
   assert.match(detail, /Video call, passport checked against KYC file/);
   assert.match(detail, /ends their \d+ active sessions?/);
   assert.equal((await second.act(`/ops/approvals/${idOf(asked.location)}/approve`)).status, 303);
+  }
 
   // Old session, old password, old authenticator and old recovery codes are all dead.
   assert.equal((await h.call('GET', '/v1/balances', { token: login.json.token })).status, 401);
@@ -662,7 +715,7 @@ twoPerson('ops: company and client set up with approval; the link goes by email 
   for (const page of [...admin.browser.pages.slice(8), ...second.browser.pages.slice(8)]) assert.doesNotMatch(page.replace(/name="(code|activationCode)"/g, ''), LINK_OR_CODE);
 });
 
-twoPerson('ops: disable ends sessions and blocks sign-in and activation; unlock and revoke-all work; removing a membership takes effect', async () => {
+test('ops: disable ends sessions and blocks sign-in and activation; unlock and revoke-all work; removing a membership takes effect', async () => {
   h = await harness();
   const { secret } = await h.activate(AMIRA);
   const { admin, second } = await pair();
@@ -679,11 +732,17 @@ twoPerson('ops: disable ends sessions and blocks sign-in and activation; unlock 
   const wrong = await h.call('POST', '/v1/auth/login', { body: { email: 'nobody@nowhere.example', password: PASSWORD } });
   assert.deepEqual([refused.status, refused.json], [wrong.status, wrong.json]);
   // N7: re-enabling gives the old credentials back, so one staff member cannot do it alone.
+  // (In single-person mode the one member of staff does, after the confirmation page; it is reported to oversight.)
   const asked = await admin.act('/ops/users/usr_amira/enable');
-  assert.match(asked.location, /^\/ops\/approvals\//);
-  assert.equal((await h.call('POST', '/v1/auth/login', { body: { email: AMIRA, password: PASSWORD } })).status, 400, 'still disabled until a second person approves');
-  assert.equal((await admin.act(`/ops/approvals/${idOf(asked.location)}/approve`)).status, 403);
-  assert.equal((await second.act(`/ops/approvals/${idOf(asked.location)}/approve`)).status, 303);
+  if (SINGLE) {
+    assert.equal(asked.location, '/ops/users/usr_amira?done=enabled');
+    assert.deepEqual((await audit('ops.oversight')).map((entry) => entry.detail.action), ['client.enable', 'client.disable']);
+  } else {
+    assert.match(asked.location, /^\/ops\/approvals\//);
+    assert.equal((await h.call('POST', '/v1/auth/login', { body: { email: AMIRA, password: PASSWORD } })).status, 400, 'still disabled until a second person approves');
+    assert.equal((await admin.act(`/ops/approvals/${idOf(asked.location)}/approve`)).status, 403);
+    assert.equal((await second.act(`/ops/approvals/${idOf(asked.location)}/approve`)).status, 303);
+  }
   assert.equal((await h.login(AMIRA, secret)).status, 200);
 
   // A disabled person cannot use an activation link either: not one issued before, not a new one.
@@ -790,7 +849,7 @@ twoPerson('four-eyes: requests wait for a different staff member, can be rejecte
   const third = await staff('third@globalconnect.example', 'ops');
   // Both have the confirmation page open and press Confirm together.
   const tokens = [confirmTokenOf((await other.browser.post(`/ops/approvals/${fresh}/approve`)).body) as string, confirmTokenOf((await third.browser.post(`/ops/approvals/${fresh}/approve`)).body) as string];
-  const [a, b] = await Promise.all([other.browser.post(`/ops/approvals/${fresh}/approve`, { _confirm: tokens[0] as string }), third.browser.post(`/ops/approvals/${fresh}/approve`, { _confirm: tokens[1] as string })]);
+  const [a, b] = await Promise.all([other.browser.post(`/ops/approvals/${fresh}/approve`, { _confirm: tokens[0] as string, password: OPS_PASSWORD }), third.browser.post(`/ops/approvals/${fresh}/approve`, { _confirm: tokens[1] as string, password: OPS_PASSWORD })]);
   assert.deepEqual([a.status, b.status].sort(), [303, 409]);
   assert.equal(h.outbox.sent.length, 1);
 
@@ -820,7 +879,7 @@ test('single-person mode (set explicitly): an action takes effect at once, for t
   assert.doesNotMatch((await admin.browser.get(reply.location)).body, LINK_OR_CODE);
 });
 
-twoPerson('H2: a company can be mapped only by an ops admin, with approval, to a real provider account that no other company uses', async () => {
+test('H2: a company can be mapped only by an ops admin, with approval, to a real provider account that no other company uses', async () => {
   h = await harness();
   const { admin, second } = await adminAndOps();
   const boss = await staff('boss@globalconnect.example', 'ops_admin');
@@ -852,17 +911,28 @@ twoPerson('H2: a company can be mapped only by an ops admin, with approval, to a
   assert.deepEqual(await h.stores.directory.getCompany('co_northfield').then((company) => [company?.providerKey, company?.providerAccountId]), ['currencycloud', 'sample-account-0001']);
 
   // A legitimate re-point: ops admin asks, the request says whose sessions will end, a second person approves, the sessions end.
-  const asked = await edit(admin, 'co_northfield', { ...northfield, providerAccountId: 'sample-account-0003', providerContactId: 'sample-contact-0003' });
+  // (Single-person mode: the ops admin reads the same on the confirmation page, types their password, and it is done.)
+  const repoint = { ...northfield, providerAccountId: 'sample-account-0003', providerContactId: 'sample-contact-0003' };
+  if (SINGLE) {
+    const detail = (await admin.browser.post('/ops/companies/co_northfield', repoint)).body;
+    assert.match(detail, /re-points the company at a different provider account/);
+    assert.match(detail, /2 people are attached to it; ALL of their sessions will be ended/);
+    assert.match(detail, /type="password" name="password"/);
+    assert.equal((await h.call('GET', '/v1/balances', { token: session })).status, 200);
+    assert.equal((await edit(admin, 'co_northfield', repoint)).status, 303);
+  } else {
+  const asked = await edit(admin, 'co_northfield', repoint);
   assert.match(asked.location, /^\/ops\/approvals\//);
   const detail = (await boss.browser.get(asked.location)).body;
   assert.match(detail, /re-points the company at a different provider account/);
   assert.match(detail, /2 people are attached to it; ALL of their sessions will be ended/);
   assert.equal((await h.call('GET', '/v1/balances', { token: session })).status, 200);
   assert.equal((await boss.act(`/ops/approvals/${idOf(asked.location)}/approve`)).status, 303);
+  }
   assert.equal((await h.stores.directory.getCompany('co_northfield'))?.providerAccountId, 'sample-account-0003');
   assert.equal((await h.call('GET', '/v1/balances', { token: session })).status, 401, 'sessions of the attached people are ended');
   const entry = (await audit('ops.company.edit')).find((item) => item.outcome === 'success');
-  assert.deepEqual([entry?.detail.mapping, entry?.detail.sessionsEnded, entry?.detail.approvedBy], ['changed', '1', boss.email]);
+  assert.deepEqual([entry?.detail.mapping, entry?.detail.sessionsEnded, entry?.detail.approvedBy], ['changed', '1', SINGLE ? undefined : boss.email]);
   // The freed account can now be used by a new company.
   await fourEyes(admin, boss, '/ops/companies', { ...northfield, name: 'New Ltd' });
 });
@@ -1021,7 +1091,7 @@ test('bootstrap: the operator command creates ops admins only while fewer than t
   assert.match((await (await staff('viewer@globalconnect.example', 'ops')).browser.get('/ops/audit?action=ops.staff.new')).body, /<tr class="alert">/);
 });
 
-twoPerson('ops: a company\'s payment approval rule is changed by request, approved only by an ops admin, audited, and the console warns when nobody could approve', async () => {
+test('ops: a company\'s payment approval rule is changed (two-person mode: by request, approved only by an ops admin; single-person mode: by one member of staff with their password), audited, and the console warns when nobody could approve', async () => {
   h = await harness();
   const admin = await staff();
   const olu = await staff('olu@globalconnect.example', 'ops');
@@ -1041,6 +1111,27 @@ twoPerson('ops: a company\'s payment approval rule is changed by request, approv
   // (Castlebrook now has the gap instead: Dana is active there and Ben, the only other person, is not.)
   assert.match((await admin.browser.get('/ops/companies')).body, /Northfield Trading Ltd<\/a><\/td><td>[^<]+<\/td><td>[^<]+<\/td><td>1 required<\/td>[^]*Castlebrook Imports Ltd[^]*1 required <span class="tag bad">Not enough approvers/);
 
+  if (SINGLE) {
+    // SINGLE-PERSON MODE (a deliberate choice: the lower `ops` role may do this alone): the confirmation page says
+    // what it does and warns, asks for THEIR password, and then it is done and reported to oversight.
+    const shown = await olu.browser.post('/ops/companies/co_northfield/approvals', { approvalsRequired: '2' });
+    assert.match(shown.body, /Change payment approvals for company “Northfield Trading Ltd” \(co_northfield\) from 1 to 2 required\. A stricter rule applies at once/);
+    assert.match(shown.body, /NOT ENOUGH APPROVERS: with 2 approvals required/);
+    assert.match(shown.body, /type="password" name="password"/);
+    assert.equal(await rule(), 1);
+    assert.notEqual((await confirmed((to, fields) => olu.browser.post(to, fields), '/ops/companies/co_northfield/approvals', { approvalsRequired: '2' }, 'not the password')).status, 303);
+    assert.equal(await rule(), 1);
+    assert.equal((await olu.act('/ops/companies/co_northfield/approvals', { approvalsRequired: '2' })).status, 303);
+    assert.equal(await rule(), 2);
+    const entry = (await audit('ops.company.approvals')).find((item) => item.outcome === 'success');
+    assert.deepEqual([entry?.target?.id, entry?.detail.from, entry?.detail.to, entry?.actor.label], ['co_northfield', '1', '2', olu.email]);
+    assert.deepEqual((await audit('ops.oversight')).map((item) => [item.detail.action, item.actor.label]), [['company.approvals', olu.email]]);
+    assert.equal((await olu.act('/ops/companies/co_northfield/approvals', { approvalsRequired: '2' })).status, 400);
+    assert.equal((await olu.act('/ops/companies/co_northfield/approvals', { approvalsRequired: '3' })).status, 400);
+    assert.match((await pat.browser.post('/ops/companies/co_northfield/approvals', { approvalsRequired: '0' })).body, /Payments created from now on will be sent without a second person/);
+    assert.equal((await pat.act('/ops/companies/co_northfield/approvals', { approvalsRequired: '1' })).status, 303);
+    assert.equal(await rule(), 1);
+  } else {
   // An ops user asks for two approvals. Nothing changes yet; the request says what it does and does not affect, and warns.
   const asked = await olu.act('/ops/companies/co_northfield/approvals', { approvalsRequired: '2' });
   assert.equal(asked.status, 303, asked.body.slice(-300));
@@ -1069,6 +1160,7 @@ twoPerson('ops: a company\'s payment approval rule is changed by request, approv
   assert.equal((await admin.act(`/ops/approvals/${toOne}/approve`)).status, 303);
   assert.equal((await admin.act(`/ops/approvals/${toZero}/approve`)).status, 409);
   assert.equal(await rule(), 1);
+  }
   // A new company starts with one approval, and renaming or re-pointing a company leaves its rule alone.
   await h.policy('co_castlebrook', 2);
   const second = await staff('second@globalconnect.example', 'ops_admin');
@@ -1079,7 +1171,7 @@ twoPerson('ops: a company\'s payment approval rule is changed by request, approv
   assert.deepEqual([companies.find((company) => company.id === 'co_castlebrook')?.providerAccountId, companies.find((company) => company.id === 'co_castlebrook')?.approvalsRequired], ['S00003', 2]);
 });
 
-twoPerson('ops confirmation: says exactly what will happen, works once, marks high-impact changes, and asks for the password only for the highest-impact approvals', async () => {
+test('ops confirmation: says exactly what will happen, works once, marks high-impact changes, and asks for the password only for the highest-impact actions (of whoever carries them out)', async () => {
   h = await harness();
   const admin = await staff();
   const boss = await staff('boss@globalconnect.example', 'ops_admin');
@@ -1116,6 +1208,79 @@ twoPerson('ops confirmation: says exactly what will happen, works once, marks hi
   // Cancel is a plain link: nothing was done.
   assert.equal((await h.stores.directory.getUser('usr_dana'))?.disabledAt ?? null, null);
 
+  if (SINGLE) {
+    // --- SINGLE-PERSON MODE. Old -> new value, company with its id; it takes effect on Confirm; giving access asks for the password.
+    const role = await page(olu, '/ops/users/usr_amira/memberships', { companyId: 'co_northfield', role: 'approver' });
+    assert.match(role.body, /<h2>Change the role of Amira Shah &lt;amira@northfield\.example&gt; in “Northfield Trading Ltd” \(co_northfield\) from admin to approver<\/h2>/);
+    assert.match(role.body, /This takes effect as soon as you confirm\./);
+    assert.deepEqual([role.danger, role.password], [false, true]);
+    // What is shown is what is confirmed: if the role is changed underneath, the old confirmation is not accepted.
+    await h.stores.directory.setMembership({ userId: 'usr_amira', companyId: 'co_northfield', role: 'creator' });
+    const stale = await post(olu, '/ops/users/usr_amira/memberships', { companyId: 'co_northfield', role: 'approver', _confirm: role.token, password: OPS_PASSWORD });
+    assert.equal(stale.status, 409);
+    assert.match(stale.body, /what it would do has changed since it was shown[^]*from creator to approver/);
+    assert.equal((await h.stores.directory.membershipsOf('usr_amira')).find((item) => item.companyId === 'co_northfield')?.role, 'creator');
+    // AN ALTERED HIDDEN FIELD: the confirmation page carries what will be done in hidden fields. Changing one (another
+    // company, another role) and sending the page's own token does nothing.
+    const honest = await page(olu, '/ops/users/usr_amira/memberships', { companyId: 'co_northfield', role: 'approver' });
+    for (const altered of [{ companyId: 'co_castlebrook', role: 'approver' }, { companyId: 'co_northfield', role: 'admin' }]) {
+      const reply = await post(olu, '/ops/users/usr_amira/memberships', { ...altered, _confirm: honest.token, password: OPS_PASSWORD });
+      assert.equal(reply.status, 409, JSON.stringify(altered));
+      assert.match(reply.body, /Nothing was done/);
+    }
+    assert.deepEqual((await h.stores.directory.membershipsOf('usr_amira')).map((item) => [item.companyId, item.role]), [['co_northfield', 'creator']]);
+    // An email: the masked address, that the old link stops working, and the password.
+    const link = await page(olu, '/ops/users/usr_ben/activation-link');
+    assert.match(link.body, /will be sent to b…@castlebrook\.example\. Any earlier link stops working\. The link is never shown to staff\./);
+    assert.equal(link.password, true);
+    assert.notEqual((await post(olu, '/ops/users/usr_ben/activation-link', { _confirm: link.token })).status, 303, 'not without the password');
+    assert.equal(h.outbox.sent.filter((message) => message.to === BEN).length, 0);
+
+    // --- The highest-impact actions ask the person doing them for their PASSWORD (never a code). ---------------
+    const actions: [string, string, Record<string, string>, RegExp][] = [
+      ['client authenticator reset', '/ops/users/usr_amira/reset-authenticator', { verification: 'Called back on the number on file' }, /How their identity was verified: “Called back on the number on file”/],
+      ['staff role change', `/ops/staff/${olu.id}/role`, { role: 'ops_admin' }, /from ops to ops_admin/],
+      ['company create', '/ops/companies', { name: 'Tideway Ltd', provider: 'provider-b', providerAccountId: 'S00002' }, /Create company “Tideway Ltd”/],
+      ['payment-approval rule to 0', '/ops/companies/co_northfield/approvals', { approvalsRequired: '0' }, /from 1 to 0 required[^]*Payments created from now on will be sent without a second person/],
+      ['company re-point', '/ops/companies/co_castlebrook', { name: 'Castlebrook Imports Ltd', provider: 'provider-b', providerAccountId: 'S00003' }, /Re-point company “Castlebrook Imports Ltd” \(co_castlebrook\) from Provider B[^<]*account S00001, to Provider B[^<]*account S00003/],
+      ['client user created', '/ops/users', { name: 'Chidi Eze', email: 'chidi@tideway.example', company1: 'co_northfield', role1: 'admin' }, /Create client user Chidi Eze/],
+    ];
+    for (const [what, url, form, says] of actions) {
+      const ask = await page(admin, url, form);
+      assert.match(ask.body, says, what);
+      assert.match(ask.body, /This takes effect as soon as you confirm\./, what);
+      assert.equal(ask.password, true, what);
+      assert.doesNotMatch(ask.body, /name="code"/);
+      const done = async () => (await audit(`ops.${what === 'client authenticator reset' ? 'client.reset_authenticator' : what === 'staff role change' ? 'staff.role' : what === 'company create' ? 'company.create' : what === 'client user created' ? 'client.create' : what.startsWith('payment') ? 'company.approvals' : 'company.edit'}`)).filter((entry) => entry.outcome === 'success').length;
+      const before = await done();
+      // No password, a wrong one, and somebody else's: refused, nothing done, and logged.
+      for (const password of [undefined, 'not my password at all', PASSWORD]) {
+        const refused = await post(admin, url, { ...form, _confirm: ask.token, ...(password ? { password } : {}) });
+        assert.equal(refused.status, 400, `${what} with password ${password}`);
+        assert.match(refused.body, /That is not your password\. Nothing was done/);
+        assert.equal(await done(), before, what);
+      }
+      assert.ok((await audit('ops.password_check')).some((entry) => entry.outcome === 'failure' && entry.actor.id === admin.id));
+      // The wrong guesses did not use the confirmation up: with the right password it goes through, once.
+      await h.stores.ops.attempts.deleteWhere(() => true);
+      assert.equal((await post(admin, url, { ...form, _confirm: ask.token, password: OPS_PASSWORD })).status, 303, what);
+      assert.equal(await done(), before + 1, what);
+      // The same confirmation again: refused (as used, or because what it asked for is already so), and nothing more is done.
+      assert.ok([400, 409].includes((await post(admin, url, { ...form, _confirm: ask.token, password: OPS_PASSWORD })).status), what);
+      assert.equal(await done(), before + 1, what);
+    }
+    // A plain rename of a company is not in that set: confirmation only. Nor is a margin change.
+    assert.equal((await page(boss, '/ops/companies/co_northfield', { name: 'Northfield Trading (UK) Ltd', provider: 'provider-a', providerAccountId: 'sample-account-0001', providerContactId: 'sample-contact-0001' })).password, false);
+    // Guessing the password from an unattended browser is counted and locks, like sign-in.
+    const invite = { name: 'New Person', email: 'new.person@globalconnect.example', role: 'ops' };
+    const guess = await page(boss, '/ops/staff', invite);
+    let status = 0;
+    for (let attempt = 0; attempt < 8 && status !== 429; attempt += 1) status = (await post(boss, '/ops/staff', { ...invite, _confirm: guess.token, password: `guess number ${attempt}` })).status;
+    assert.equal(status, 429);
+    assert.equal((await post(boss, '/ops/staff', { ...invite, _confirm: guess.token, password: OPS_PASSWORD })).status, 429, 'locked: even the right password waits');
+    assert.equal(await h.stores.ops.users.findByEmail('new.person@globalconnect.example'), null);
+    assert.equal((await h.stores.ops.approvals.list()).length, 0, 'no request was made by anything');
+  } else {
   // --- A request: old -> new value, company with its id, and that it only asks. ----------------------------
   const role = await page(olu, '/ops/users/usr_amira/memberships', { companyId: 'co_northfield', role: 'approver' });
   assert.match(role.body, /<h2>Change the role of Amira Shah &lt;amira@northfield\.example&gt; in “Northfield Trading Ltd” \(co_northfield\) from admin to approver<\/h2>/);
@@ -1133,12 +1298,13 @@ twoPerson('ops confirmation: says exactly what will happen, works once, marks hi
   const asked = await post(olu, '/ops/users/usr_ben/activation-link', { _confirm: link.token });
   assert.equal(asked.status, 303);
 
-  // --- Approving an ordinary request: confirmation, no password. --------------------------------------------
+  // --- Approving something that gives a person a way in (an activation link): confirmation AND the approver's password.
   const approveLink = await page(admin, `/ops/approvals/${idOf(asked.location)}/approve`);
   assert.match(approveLink.body, /<h2>Approve and carry out: Email an activation link to client Ben Okoro/);
   assert.match(approveLink.body, /Requested by olu@globalconnect\.example on /);
-  assert.deepEqual([approveLink.danger, approveLink.password], [false, false]);
-  assert.equal((await post(admin, `/ops/approvals/${idOf(asked.location)}/approve`, { _confirm: approveLink.token })).status, 303);
+  assert.deepEqual([approveLink.danger, approveLink.password], [false, true]);
+  assert.notEqual((await post(admin, `/ops/approvals/${idOf(asked.location)}/approve`, { _confirm: approveLink.token })).status, 303, 'not without the password');
+  assert.equal((await post(admin, `/ops/approvals/${idOf(asked.location)}/approve`, { _confirm: (await page(admin, `/ops/approvals/${idOf(asked.location)}/approve`)).token, password: OPS_PASSWORD })).status, 303);
 
   // --- The highest-impact approvals ask for the approver's PASSWORD (never a code). -------------------------
   const requests: [string, string, Record<string, string>, RegExp][] = [
@@ -1189,6 +1355,7 @@ twoPerson('ops confirmation: says exactly what will happen, works once, marks hi
   assert.equal((await post(boss, `/ops/approvals/${invite}/approve`, { _confirm: guess.token, password: OPS_PASSWORD })).status, 429, 'locked: even the right password waits');
   assert.equal((await h.stores.ops.approvals.get(invite))?.status, 'pending');
 
+  }
   // The reset still needs its identity-verification note: without it there is not even a confirmation page.
   assert.equal((await post(admin, `/ops/staff/${olu.id}/reset-authenticator`, {})).status, 400);
   // And the idle limit is the server's: ten minutes without a request and the next one, even a Confirm, is refused.
@@ -1200,7 +1367,7 @@ twoPerson('ops confirmation: says exactly what will happen, works once, marks hi
   assert.equal((await h.stores.directory.getUser('usr_dana'))?.disabledAt ?? null, null);
 });
 
-twoPerson('ops behind the demo gate: sign-in, CSRF and the confirmation flow work unchanged, and the gate cookie is not a staff session', async () => {
+test('ops behind the demo gate: sign-in, CSRF and the confirmation flow work unchanged, and the gate cookie is not a staff session', async () => {
   h = await harness({ demoAccessPassword: 'orchard-lantern-47-quay' });
   // Without the gate cookie there is no console at all.
   assert.equal((await h.app.inject({ method: 'GET', url: '/ops/login', headers: { accept: 'text/html' } })).headers.location, '/demo-access?next=%2Fops%2Flogin');
@@ -1223,10 +1390,8 @@ twoPerson('ops behind the demo gate: sign-in, CSRF and the confirmation flow wor
   const shown = await olu.browser.post('/ops/users/usr_amira/revoke-sessions');
   assert.match(shown.body, /<h2>Revoke all sessions of client Amira Shah/);
   assert.equal((await olu.act('/ops/users/usr_amira/revoke-sessions')).status, 303);
-  const asked = await olu.act('/ops/users/usr_ben/activation-link');
-  assert.equal(asked.status, 303);
-  assert.equal((await admin.act(`/ops/approvals/${idOf(asked.location)}/approve`)).status, 303);
-  assert.equal(h.outbox.sent.length, 1);
+  await fourEyes(olu, admin, '/ops/users/usr_ben/activation-link');
+  assert.equal(h.outbox.sent.filter((message) => message.to === BEN).length, 1);
   assert.equal((await admin.browser.post('/ops/logout')).status, 303);
   assert.equal((await admin.browser.get('/ops/users')).location, '/ops/login', 'signed out of the console, still through the gate');
 });
@@ -1297,7 +1462,7 @@ test('H3: a company edit that is waiting for the provider does not undo a deacti
   assert.equal((await directory.getCompany('co_castlebrook'))?.deactivatedAt, 5);
 });
 
-twoPerson('M3: a company cannot be re-pointed, by request or by approval, while one of its payments is being sent; the request says how many are waiting', async () => {
+test('M3: a company cannot be re-pointed, by request or by approval, while one of its payments is being sent; the request says how many are waiting', async () => {
   h = await harness();
   const { admin, second } = await pair();
   const amira = await client(AMIRA);
@@ -1308,10 +1473,26 @@ twoPerson('M3: a company cannot be re-pointed, by request or by approval, while 
   assert.equal(created.json.status, 'awaiting_approval');
   const id = created.json.id as string;
 
+  let requestId = '';
+  if (SINGLE) {
+    // SINGLE-PERSON MODE: while the payment only waits for approval the confirmation page says what happens to it...
+    assert.match((await admin.browser.post('/ops/companies/co_northfield', MOVED)).body, /1 payment of this company is waiting for approval\. After the re-point it can no longer be approved/);
+    // ...and once it is being sent, with the outcome unknown, the re-point is refused outright: nothing changes, nobody is signed out.
+    h.providerA.paymentFault = 'lost_response';
+    const approved = await h.call('POST', `/v1/payments/${id}/approve`, { token: dana.token, headers: { 'x-step-up-token': await dana.grant('payment.approve', { paymentId: id }) } });
+    assert.equal(approved.json.status, 'unknown');
+    const refused = await admin.act('/ops/companies/co_northfield', MOVED);
+    assert.equal(refused.status, 409);
+    assert.match(refused.body, /1 payment of this company is being sent to the provider and the outcome is not known yet/);
+    assert.equal((await h.stores.directory.getCompany('co_northfield'))?.providerAccountId, 'sample-account-0001');
+    assert.equal((await h.call('GET', '/v1/balances', { token: amira.token })).status, 200);
+    void second;
+  } else {
   // Asked for while the payment only waits for approval: allowed, and the request says what happens to that payment.
   const asked = await admin.act('/ops/companies/co_northfield', MOVED);
   assert.match(asked.location, /^\/ops\/approvals\//);
   const request = idOf(asked.location);
+  requestId = request;
   assert.match((await h.stores.ops.approvals.get(request))?.warnings.join(' ') ?? '', /1 payment of this company is waiting for approval\. After the re-point it can no longer be approved/);
   assert.match((await second.browser.get(asked.location)).body, /1 payment of this company is waiting for approval/);
 
@@ -1331,20 +1512,32 @@ twoPerson('M3: a company cannot be re-pointed, by request or by approval, while 
   assert.equal((await second.act('/ops/companies/co_northfield', { ...MOVED, name: 'Northfield Trading Limited' })).status, 409);
   assert.equal((await h.stores.ops.approvals.list()).length, 1);
 
+  }
   // Once the send is settled (found at the provider under its key), the same request can be approved.
   h.clock.advance(31_000);
   assert.deepEqual(await h.held.sweep(), { expired: 0, settled: 1 });
   assert.equal((await h.stores.payments.get(id))?.status, 'sent');
-  assert.equal((await second.act(`/ops/approvals/${request}/approve`)).status, 303);
+  if (SINGLE) assert.equal((await admin.act('/ops/companies/co_northfield', MOVED)).status, 303);
+  else assert.equal((await second.act(`/ops/approvals/${requestId}/approve`)).status, 303);
   assert.equal((await h.stores.directory.getCompany('co_northfield'))?.providerAccountId, 'sample-account-0003');
 });
 
-twoPerson('M7: one provider account, one company, and one company per name, are rules of the database: two approvals at the same moment make one company', async () => {
+test('M7: one provider account, one company, and one company per name, are rules of the database: two approvals (or, in single-person mode, two creations) at the same moment make one company', async () => {
   h = await harness({}, undefined, { storeLatency: true });
   const { admin, second } = await pair();
   const count = async () => (await h.stores.directory.listCompanies()).length;
   const race = async (first: Record<string, string>, other: Record<string, string>) => {
     const before = await count();
+    if (SINGLE) {
+      // SINGLE-PERSON MODE: two ops admins create at the same moment. One company; the other is told why, in plain words.
+      const other2 = await staff(`boss${before}@globalconnect.example`, 'ops_admin');
+      const shown = [await admin.browser.post('/ops/companies', first), await other2.browser.post('/ops/companies', other)];
+      const both = await Promise.all([admin, other2].map((who, index) => who.browser.post('/ops/companies', { ...[first, other][index], _confirm: confirmTokenOf(shown[index]!.body) as string, password: OPS_PASSWORD })));
+      assert.deepEqual(both.map((reply) => reply.status).sort(), [303, 409]);
+      assert.equal(await count(), before + 1);
+      assert.match(both.find((reply) => reply.status === 409)?.body ?? '', /already (used by|the name of) another company|already/i);
+      return;
+    }
     const requests: string[] = [];
     for (const form of [first, other]) requests.push(idOf((await admin.act('/ops/companies', form)).location));
     assert.ok(requests.every((id) => id.startsWith('req_')), 'both requests pass the checks while neither company exists');
@@ -1363,6 +1556,19 @@ twoPerson('M7: one provider account, one company, and one company per name, are 
 
   // When the check in code is passed by both (here: it is shown the companies as they were a moment earlier), the
   // database refuses the second, and staff are told so in plain words, not shown an error page.
+  const listCompanies = h.stores.directory.listCompanies.bind(h.stores.directory);
+  if (SINGLE) {
+    const free: Record<string, string> = (await h.stores.directory.listCompanies()).some((item) => item.providerAccountId === 'S00003') ? { provider: 'provider-a', providerAccountId: 'sample-account-0002', providerContactId: 'sample-contact-0002' } : { provider: 'provider-b', providerAccountId: 'S00003' };
+    const stale = await h.stores.directory.listCompanies();
+    await h.stores.directory.saveCompany({ id: 'co_early', name: 'Early Ltd', providerKey: 'currencycloud', providerAccountId: 'sample-account-0003', providerContactId: 'sample-contact-0003' });
+    await h.stores.directory.saveCompany({ id: 'co_late', name: 'Late Ltd', providerKey: 'equals', providerAccountId: 'S00009', providerContactId: '' });
+    h.stores.directory.listCompanies = async () => stale;
+    for (const [form, words] of [[{ name: 'Later Ltd', provider: 'provider-a', providerAccountId: 'sample-account-0003', providerContactId: 'sample-contact-0003' }, /provider account/], [{ name: 'late  LTD', ...free }, /Another company already has that name/]] as const) {
+      const refused = await admin.act('/ops/companies', form);
+      assert.equal(refused.status, 409, refused.body.slice(-300));
+      assert.match(refused.body, words);
+    }
+  } else {
   const late = idOf((await admin.act('/ops/companies', { name: 'Later Ltd', provider: 'provider-a', providerAccountId: 'sample-account-0003', providerContactId: 'sample-contact-0003' })).location);
   // (Whichever of the two accounts the second race left free.)
   const free: Record<string, string> = (await h.stores.directory.listCompanies()).some((item) => item.providerAccountId === 'S00003') ? { provider: 'provider-a', providerAccountId: 'sample-account-0002', providerContactId: 'sample-contact-0002' } : { provider: 'provider-b', providerAccountId: 'S00003' };
@@ -1371,13 +1577,13 @@ twoPerson('M7: one provider account, one company, and one company per name, are 
   const stale = await h.stores.directory.listCompanies();
   await h.stores.directory.saveCompany({ id: 'co_early', name: 'Early Ltd', providerKey: 'currencycloud', providerAccountId: 'sample-account-0003', providerContactId: 'sample-contact-0003' });
   await h.stores.directory.saveCompany({ id: 'co_late', name: 'Late Ltd', providerKey: 'equals', providerAccountId: 'S00009', providerContactId: '' });
-  const listCompanies = h.stores.directory.listCompanies.bind(h.stores.directory);
   h.stores.directory.listCompanies = async () => stale;
   for (const [id, words] of [[late, /provider account/], [twin, /Another company already has that name/]] as const) {
     const refused = await second.act(`/ops/approvals/${id}/approve`);
     assert.equal(refused.status, 409, refused.body.slice(-300));
     assert.match(refused.body, words);
     assert.equal((await h.stores.ops.approvals.get(id))?.status, 'pending');
+  }
   }
   h.stores.directory.listCompanies = listCompanies;
   assert.equal(await count(), 6);
@@ -1577,7 +1783,7 @@ twoPerson('N10: finishing or closing an interrupted request takes exactly the ch
   assert.equal((await h.stores.ops.users.get(subject.id))?.role, 'ops', 'what was done stays done; the request says it may be partly done');
 });
 
-twoPerson('a change of a company\'s approval rule is written to the company as it is at that moment, not to a copy read earlier', async () => {
+test('a change of a company\'s approval rule is written to the company as it is at that moment, not to a copy read earlier', async () => {
   let deactivate = false;
   h = await harness({}, undefined, {
     storeLatency: true,
@@ -1590,9 +1796,16 @@ twoPerson('a change of a company\'s approval rule is written to the company as i
     },
   });
   const { admin, second } = await pair();
-  const id = idOf((await admin.act('/ops/companies/co_northfield/approvals', { approvalsRequired: '2' })).location);
-  deactivate = true;
-  assert.equal((await second.act(`/ops/approvals/${id}/approve`)).status, 303);
+  if (SINGLE) {
+    // (The one person's own Confirm carries it out: the gap is opened just before that.)
+    const shown = await admin.browser.post('/ops/companies/co_northfield/approvals', { approvalsRequired: '2' });
+    deactivate = true;
+    assert.equal((await admin.browser.post('/ops/companies/co_northfield/approvals', { approvalsRequired: '2', _confirm: confirmTokenOf(shown.body) as string, password: OPS_PASSWORD })).status, 303);
+  } else {
+    const id = idOf((await admin.act('/ops/companies/co_northfield/approvals', { approvalsRequired: '2' })).location);
+    deactivate = true;
+    assert.equal((await second.act(`/ops/approvals/${id}/approve`)).status, 303);
+  }
   assert.equal(deactivate, false, 'the change landed in the gap');
   const company = await h.stores.directory.getCompany('co_northfield');
   assert.deepEqual([company?.approvalsRequired, company?.deactivatedAt, company?.previousName], [2, 5, 'Old Name']);
@@ -1600,7 +1813,7 @@ twoPerson('a change of a company\'s approval rule is written to the company as i
 
 // --- Email ------------------------------------------------------------------------------------------
 
-twoPerson('Mail page: staff see how many emails are waiting, sent, failed or held back, and which failed, without ever seeing a subject, a body, a link or a whole address', async () => {
+test('Mail page: staff see how many emails are waiting, sent, failed or held back, and which failed, without ever seeing a subject, a body, a link or a whole address', async () => {
   h = await harness();
   const { admin, second } = await pair();
   const olu = await staff('olu@globalconnect.example', 'ops');
@@ -1626,11 +1839,13 @@ twoPerson('Mail page: staff see how many emails are waiting, sent, failed or hel
   }
   let last = await fourEyes(admin, second, '/ops/users/usr_ben/activation-link');
   // While it is within the allowance the console says "sent", and the audit entry says sentTo...
-  assert.match((await second.browser.get(`/ops/approvals/${last.id}`)).body, /An activation email was sent to b…@castlebrook\.example\./);
+  // (Two-person mode says it on the request; single-person mode on the person's page, straight after the action.)
+  const after = async (done: typeof last) => (await (SINGLE ? admin : second).browser.get(SINGLE ? done.approved.location : `/ops/approvals/${done.id}`)).body;
+  assert.match(await after(last), SINGLE ? /An activation email was sent to the address on file\./ : /An activation email was sent to b…@castlebrook\.example\./);
   for (let n = 0; n < 6; n += 1) last = await fourEyes(admin, second, '/ops/users/usr_ben/activation-link');
   // ...and the one over it is NOT called sent: the console says it is deferred, and so does the audit log.
-  const approvalPage = (await second.browser.get(`/ops/approvals/${last.id}`)).body;
-  assert.match(approvalPage, /An activation email for b…@castlebrook\.example was written to the outbox and was <strong>not sent yet \(deferred\)<\/strong>/);
+  const approvalPage = await after(last);
+  assert.match(approvalPage, SINGLE ? /An activation email is in the outbox but DEFERRED/ : /An activation email for b…@castlebrook\.example was written to the outbox and was <strong>not sent yet \(deferred\)<\/strong>/);
   assert.doesNotMatch(approvalPage, /An activation email was sent to/);
   const linkEntries = (await audit('ops.client.activation_link')).filter((entry) => entry.outcome === 'success' && entry.target?.id === 'usr_ben');
   assert.deepEqual([linkEntries[0]?.detail.email, linkEntries[0]?.detail.queuedFor, linkEntries[0]?.detail.sentTo], ['deferred', 'b…@castlebrook.example', undefined]);
@@ -1639,7 +1854,9 @@ twoPerson('Mail page: staff see how many emails are waiting, sent, failed or hel
   assert.equal(page.status, 200);
   assert.match(page.body, /<dt>Waiting to be sent<\/dt><dd>1 \(the oldest since [^)]+\)<\/dd>/);
   assert.match(page.body, /<dt>Of those, deferred by an hourly allowance \(they WILL be sent\)<\/dt><dd>1<\/dd>/);
-  assert.match(page.body, /<dt>Failed<\/dt><dd>1<\/dd>/);
+  // (Two failed while the mail server was down: Dana's link, and the notice of it to the administrator of her company at the client.)
+  assert.match(page.body, /<dt>Failed<\/dt><dd>2<\/dd>/);
+  assert.match(page.body, /<td>a…@northfield\.example<\/td><td>security: security\.notice<\/td><td>failed<\/td><td>6<\/td><td>ETIMEDOUT<\/td>/);
   assert.match(page.body, /<td>d…@adviser\.example<\/td><td>activation: activation\.client<\/td><td>failed<\/td><td>6<\/td><td>ETIMEDOUT<\/td>/);
   assert.match(page.body, /<td>b…@castlebrook\.example<\/td><td>activation: activation\.client<\/td><td>deferred: will be sent when the allowance frees<\/td><td>0<\/td><td>recipient allowance<\/td>/);
   // An hour later it goes, by itself.
@@ -1665,7 +1882,7 @@ const HOUR_MS = 60 * 60_000;
 const linksTo = (email: string) => h.outbox.sent.filter((message) => message.to === email && /\/activate#code=/.test(message.text));
 const noticesTo = (email: string) => h.outbox.sent.filter((message) => message.to === email && /^Security notice/.test(message.subject)).map((message) => message.text);
 
-twoPerson('authenticator reset: once approved NOTHING changes for 24 hours; the client is told at once; signing in cancels it; so can any ops admin; only then are the credentials cleared and the link sent', async () => {
+test('authenticator reset: once approved NOTHING changes for 24 hours; the client is told at once; signing in cancels it; so can any ops admin; only then are the credentials cleared and the link sent', async () => {
   h = await harness({ authenticatorResetDelayMs: 24 * HOUR_MS });
   const { admin, second } = await pair();
   const olu = await staff('olu@globalconnect.example', 'ops');
@@ -1685,7 +1902,7 @@ twoPerson('authenticator reset: once approved NOTHING changes for 24 hours; the 
 
   // --- 1. Approved: the client is told, nothing else happens.
   const first = await ask('usr_amira');
-  assert.equal(first.record?.status, 'approved');
+  if (!SINGLE) assert.equal(first.record?.status, 'approved');
   const before = await h.stores.directory.getUser('usr_amira');
   assert.ok(before?.activatedAt && before.totpSecret === amira.secret, 'credentials untouched');
   assert.equal(linksTo(AMIRA).length, 0, 'no activation link yet');
@@ -1707,7 +1924,8 @@ twoPerson('authenticator reset: once approved NOTHING changes for 24 hours; the 
   assert.equal((await h.login(AMIRA, amira.secret)).status, 200);
   assert.equal((await h.authenticatorResets.waiting()).length, 0);
   const cancelled = (await audit('system.client.reset_authenticator.cancelled'))[0];
-  assert.deepEqual([cancelled?.target?.label, cancelled?.detail.by, cancelled?.detail.request], [AMIRA, 'an authenticator code was accepted', first.id]);
+  assert.deepEqual([cancelled?.target?.label, cancelled?.detail.by], [AMIRA, 'an authenticator code was accepted']);
+  if (!SINGLE) assert.equal(cancelled?.detail.request, first.id);
   assert.match(noticesTo(AMIRA).at(-1) ?? '', /reset of the authenticator on your account was cancelled\. Nothing was changed/);
   // The delay passes: nothing happens. She keeps her account.
   h.clock.advance(30 * HOUR_MS);
@@ -1719,7 +1937,7 @@ twoPerson('authenticator reset: once approved NOTHING changes for 24 hours; the 
   await again();
   const secondAsk = await ask('usr_dana');
   const reset = (await h.authenticatorResets.waiting())[0];
-  assert.equal(reset?.requestId, secondAsk.id);
+  if (!SINGLE) assert.equal(reset?.requestId, secondAsk.id);
   assert.equal((await olu.act(`/ops/authenticator-resets/${reset?.id}/cancel`)).status, 403);
   const confirmPage = await admin.browser.post(`/ops/authenticator-resets/${reset?.id}/cancel`);
   assert.match(confirmPage.body, /Cancel the authenticator reset of client Dana Reid[^]*The reset will not happen\. Nothing about the account is changed/);
@@ -1733,6 +1951,19 @@ twoPerson('authenticator reset: once approved NOTHING changes for 24 hours; the 
   await h.authenticatorResets.runDue();
   assert.equal((await h.stores.directory.getUser('usr_dana'))?.totpSecret, dana.secret);
   assert.equal(linksTo(DANA).length, 0);
+
+  // --- 2b. THE MEMBER OF STAFF WHO SCHEDULED ONE CAN CANCEL IT, ops admin or not; another ops user cannot.
+  await again();
+  const pat = await staff('pat@globalconnect.example', 'ops');
+  await fourEyes(olu, admin, '/ops/users/usr_dana/reset-authenticator', { verification: 'Called back on the number on file' });
+  const mine = (await h.authenticatorResets.waiting())[0];
+  assert.equal(mine?.requestedBy, olu.email);
+  assert.equal((await pat.act(`/ops/authenticator-resets/${mine?.id}/cancel`)).status, 403);
+  assert.doesNotMatch((await pat.browser.get('/ops/users/usr_dana')).body, /authenticator-resets\/ar_/);
+  assert.match((await olu.browser.get('/ops/users/usr_dana')).body, /authenticator-resets\/ar_[^"]+\/cancel/);
+  assert.match((await olu.act(`/ops/authenticator-resets/${mine?.id}/cancel`)).location, /done=reset_cancelled/);
+  assert.equal((await h.authenticatorResets.waiting()).length, 0);
+  assert.equal((await h.stores.directory.getUser('usr_dana'))?.totpSecret, dana.secret);
 
   // --- 3. Nobody signs in, nobody cancels: after the delay, and not a minute before, it happens. Once.
   await again();
@@ -1942,8 +2173,24 @@ singlePerson('ops: ONE member of staff changes a company’s FX margin, in perce
   await refused({ defaultPercent: '-0.05' }, /cannot be negative/);
   await refused({ overrides: 'GBPUSD sell -0.10' }, /cannot be negative/);
   await refused({ tiers: '50000 -0.01' }, /cannot be negative/);
-  await refused({ defaultPercent: '3.01' }, /The default margin: 3\.01% is above the usual limit of 3\.00%\. If that is really meant, tick/);
-  await refused({ forwardPercent: '4.5' }, /4\.50% is above the usual limit of 3\.00%/);
+  await refused({ defaultPercent: '3.01' }, /The default margin: 3\.01% is at or above the usual limit of 3\.00%\. If that is really meant, tick/);
+  await refused({ forwardPercent: '4.5' }, /4\.50% is at or above the usual limit of 3\.00%/);
+  // THE BOUNDARY: the limit itself needs the tick-box ("3" typed by somebody thinking in basis points is 3.00%); one step under it does not.
+  await refused({ defaultPercent: '3' }, /The default margin: 3\.00% is at or above the usual limit of 3\.00%/);
+  assert.equal((await fill(olu, { defaultPercent: '2.99' })).status, 200);
+  const atLimit = await fill(olu, { defaultPercent: '3', allowHigh: 'yes' });
+  assert.equal(atLimit.status, 200);
+  assert.match(atLimit.body, /This sets a margin of 3\.00%, at or above the usual limit of 3\.00%\. It was asked for explicitly\./);
+  // ...and the page points at what to look at twice: one percent or more, and six times what it was, old and new side by side.
+  assert.match(atLimit.body, /The default margin is 3\.00%, which is one percent or more \(now 3\.00%, was 0\.50%\)\. Margins are typed as percentages: 0\.50 is half of one percent\. Check this is what you mean\./);
+  assert.match(atLimit.body, /The default margin changes to 6 times what it was: now 3\.00%, was 0\.50%\./);
+  // ZERO is pointed out wherever it is: the default, forwards, an override.
+  const zero = await fill(olu, { defaultPercent: '0.50', forwardPercent: '0', overrides: 'GBPUSD sell 0' });
+  assert.match(zero.body, /The margin for forward contracts becomes ZERO \(now 0\.00%, was 0\.50%\): Global Connect earns nothing on the conversions it applies to\./);
+  assert.match(zero.body, /The margin for GBPUSD \(sell\) becomes ZERO/);
+  assert.match((await fill(olu, { defaultPercent: '0' })).body, /The default margin becomes ZERO/);
+  assert.match((await fill(olu, { defaultPercent: '0.10' })).body, /The default margin changes to 5 times LESS than it was: now 0\.10%, was 0\.50%\./);
+  assert.doesNotMatch((await fill(olu, { defaultPercent: '0.45' })).body, /times|one percent or more|ZERO/);
   await refused({ defaultPercent: '20.01', allowHigh: 'yes' }, /20\.01% is above the maximum of 20\.00%/);
   await refused({ defaultPercent: '50' }, /The default margin: 50\.00% is above the maximum of 20\.00%\. \(Margins are percentages: for half a percent write 0\.50\.\)/);
   await refused({ defaultPercent: '50', allowHigh: 'yes' }, /50\.00% is above the maximum of 20\.00%/);
@@ -1964,7 +2211,9 @@ singlePerson('ops: ONE member of staff changes a company’s FX margin, in perce
   const wanted = { defaultPercent: '0,80', forwardPercent: '1.2%', overrides: 'GBPUSD sell 0.40\nEURUSD both 0,35 %', tiers: '50000 0.6' };
   const confirmation = await fill(olu, wanted);
   assert.equal(confirmation.status, 200);
-  assert.match(confirmation.body, /Change the FX margin for company “Northfield Trading Ltd” \(co_northfield\) FROM default 0\.50%; forwards as spot \(the server default\) TO default 0\.80%; forwards 1\.20%; GBPUSD sell 0\.40%; EURUSD both 0\.35%; from GBP 50000: 0\.60%\./);
+  // THE NEW VALUES FIRST, then what they were.
+  assert.match(confirmation.body, /Change the FX margin for company “Northfield Trading Ltd” \(co_northfield\) TO default 0\.80%; forwards 1\.20%; GBPUSD sell 0\.40%; EURUSD both 0\.35%; from GBP 50000: 0\.60% \(was default 0\.50%; forwards as spot, the server default\)\./);
+  assert.match(confirmation.body, /The margin for forward contracts is 1\.20%, which is one percent or more \(now 1\.20%, was 0\.50%\)/);
   assert.match(confirmation.body, /Worked example at the provider’s rate now: selling GBP 10,000 for USD: the client rate changes from 1\.293500 to 1\.294800, so they receive USD 12948\.00 instead of USD 12935\.00; buying GBP 10,000 with USD: the client rate changes from 1\.306500 to 1\.310400, so they pay USD 13104\.00 instead of USD 13065\.00; selling GBP 50,000 for USD: [^;]+; a forward selling GBP 10,000 for USD: /);
   assert.match(confirmation.body, /This takes effect as soon as you confirm\./);
   assert.match(confirmation.body, /Nobody else approves this: it is recorded in your name and shown to the other staff\./);
@@ -1998,7 +2247,7 @@ singlePerson('ops: ONE member of staff changes a company’s FX margin, in perce
   assert.match((await pat.browser.get('/ops/companies/co_northfield')).body, /name="defaultPercent"[^>]*value="0\.80">[^]*name="forwardPercent"[^>]*value="1\.20">[^]*>GBPUSD sell 0\.40\nEURUSD both 0\.35<\/textarea>[^]*>50000 0\.60<\/textarea>/);
   // THE OTHER STAFF ARE SHOWN IT: the week's high-impact changes, with who and when, on the console's first page (and on Approvals).
   for (const path of ['/ops/users', '/ops/approvals']) {
-    assert.match((await admin.browser.get(path)).body, new RegExp(`<h2>High-impact changes in the last 7 days</h2>[^]*<td>${olu.email}</td><td>Change the FX margin for company “Northfield Trading Ltd” \\(co_northfield\\) FROM default 0\\.50%; forwards as spot \\(the server default\\) TO default 0\\.80%; forwards 1\\.20%; GBPUSD sell 0\\.40%; EURUSD both 0\\.35%; from GBP 50000: 0\\.60%\\.`), path);
+    assert.match((await admin.browser.get(path)).body, new RegExp(`<h2>High-impact changes in the last 7 days</h2>[^]*<td>${olu.email}</td><td>Change the FX margin for company “Northfield Trading Ltd” \\(co_northfield\\) TO default 0\\.80%; forwards 1\\.20%; GBPUSD sell 0\\.40%; EURUSD both 0\\.35%; from GBP 50000: 0\\.60% \\(was default 0\\.50%; forwards as spot, the server default\\)\\.`), path);
   }
   assert.match((await pat.browser.get('/ops/users')).body, /High-impact changes in the last 7 days/);
   // The other company is untouched.
@@ -2007,7 +2256,7 @@ singlePerson('ops: ONE member of staff changes a company’s FX margin, in perce
   // What is already there is refused; a high margin needs the tick-box, and the confirmation page then warns.
   assert.match((await change(pat, wanted)).body, /That is already this company’s margin/);
   const high = await fill(pat, { defaultPercent: '4.5', allowHigh: 'yes' });
-  assert.match(high.body, /This sets a margin of 4\.50%, above the usual limit of 3\.00%\. It was asked for explicitly\./);
+  assert.match(high.body, /This sets a margin of 4\.50%, at or above the usual limit of 3\.00%\. It was asked for explicitly\./);
   assert.match(high.body, /Allow|allowHigh/);
   // STALE: two people start from the same margin. The second to confirm is refused, because it changed under them.
   h.clock.advance(1000);
@@ -2015,7 +2264,7 @@ singlePerson('ops: ONE member of staff changes a company’s FX margin, in perce
   const stale = await pat.browser.submit(url);
   assert.equal(stale.status, 409);
   assert.match(stale.body, /That confirmation has expired, or what it would do has changed since it was shown\. Nothing was done\. Check what is shown now and confirm again\./);
-  assert.match(stale.body, /FROM default 0\.70%; forwards as spot TO default 4\.50%/, 'the page now shows the change from where things really stand');
+  assert.match(stale.body, /TO default 4\.50%; forwards as spot \(was default 0\.70%; forwards as spot\)/, 'the page now shows the change from where things really stand');
   assert.equal((await stored())?.defaultBps, 70);
   assert.equal((await audit('ops.margin.changed')).length, 2);
 
@@ -2130,7 +2379,7 @@ test('ops: staff see a person’s notification state (counts and choices), never
   assert.equal(h.opsRoutes.filter((route) => /notif|alert/i.test(route.url)).length, 0);
 });
 
-twoPerson('ops: the console says honestly whether the WARNING before an authenticator reset has been delivered, and that the delay has not started until it has', async () => {
+test('ops: the console says honestly whether the WARNING before an authenticator reset has been delivered, and that the delay has not started until it has', async () => {
   h = await harness({ authenticatorResetDelayMs: 24 * HOUR_MS });
   const { admin, second } = await pair();
   await h.activate(AMIRA);
@@ -2139,9 +2388,7 @@ twoPerson('ops: the console says honestly whether the WARNING before an authenti
     if (message.to === AMIRA) throw Object.assign(new Error('mail server down'), { code: 'ETIMEDOUT' });
     return send(message);
   };
-  const asked = await admin.act('/ops/users/usr_amira/reset-authenticator', { verification: 'Called back on the number on file' });
-  const approved = await second.act(`/ops/approvals/${idOf(asked.location)}/approve`);
-  assert.equal(approved.status, 303);
+  await fourEyes(admin, second, '/ops/users/usr_amira/reset-authenticator', { verification: 'Called back on the number on file' });
   // Not "the client has been told": the warning is still in the outbox.
   const entry = (await audit('ops.client.reset_authenticator')).find((item) => item.outcome === 'success');
   assert.deepEqual([entry?.detail.warningQueuedFor, entry?.detail.warningSentTo, entry?.detail.noticeTo, entry?.detail.takesEffect], ['a…@northfield.example', undefined, undefined, 'not before the warning has been delivered']);
@@ -2161,6 +2408,8 @@ singlePerson('SINGLE-PERSON MODE: one member of staff, alone, carries out every 
   h = await harness({ fourEyes: false, opsOversightEmails: ['director@oversight.example'], authenticatorResetDelayMs: 24 * 60 * 60_000, mailPerRecipientPerHour: 2 });
   // THE ONLY member of staff there is. Nothing below needs a second one to exist.
   const admin = await staff();
+  // (An administrator of Northfield at the client, who will be told when staff give somebody access to it.)
+  await h.activate(AMIRA);
   assert.equal((await h.stores.ops.users.list()).length, 1);
   const from = admin.browser.pages.length;
   const DIRECTOR = 'director@oversight.example';
@@ -2195,20 +2444,33 @@ singlePerson('SINGLE-PERSON MODE: one member of staff, alone, carries out every 
   await alone('/ops/companies', { name: 'Tideway Ltd', provider: 'provider-b', providerAccountId: 'S00002' }, true);
   const companyId = (await h.stores.directory.listCompanies()).find((item) => item.name === 'Tideway Ltd')?.id as string;
   assert.ok(companyId);
-  // A CLIENT USER in it: confirmation only. The email-domain check is on the confirmation page (there is no approver to show it to).
-  const created = await alone('/ops/users', { name: 'Chidi Eze', email: 'chidi@tideway.example', company1: companyId, role1: 'admin' }, false);
+  // A CLIENT USER in it: GIVING SOMEBODY A WAY IN takes the password (so do attaching them and sending the link). The
+  // email-domain check is on the confirmation page (there is no approver to show it to).
+  const created = await alone('/ops/users', { name: 'Chidi Eze', email: 'chidi@tideway.example', company1: companyId, role1: 'admin' }, true);
   assert.match(created.body, /Email domain tideway\.example\. Nobody is in “Tideway Ltd” \([\w-]+\) yet, so there is nothing to compare it with/);
   const userId = (await h.stores.directory.findUserByEmail('chidi@tideway.example'))?.id as string;
   // AN ACTIVATION LINK: it goes to the address on file and is never shown to the member of staff.
-  const mailed = await alone(`/ops/users/${userId}/activation-link`, {}, false);
+  const mailed = await alone(`/ops/users/${userId}/activation-link`, {}, true);
   assert.equal(mailed.location, `/ops/users/${userId}?done=mailed_sent`);
   assert.equal(h.outbox.sent.filter((message) => message.to === 'chidi@tideway.example' && /\/activate#code=/.test(message.text)).length, 1);
   const chidi = await activateClient('chidi@tideway.example');
   // ATTACHED to another company: the stranger's email domain is flagged on the confirmation page.
-  const attached = await alone(`/ops/users/${userId}/memberships`, { companyId: 'co_northfield', role: 'creator' }, false);
+  const attached = await alone(`/ops/users/${userId}/memberships`, { companyId: 'co_northfield', role: 'creator' }, true);
   assert.match(attached.body, /tideway\.example/);
   assert.match(attached.body, /northfield\.example/);
-  // DISABLED (taking access away: not reported) and RE-ENABLED (giving it back: reported).
+  // THE COMPANY'S OWN ADMINISTRATOR IS TOLD, by email and in the app: who, with what role, in which company. No address, no link.
+  const toldAmira = h.outbox.sent.filter((message) => message.to === AMIRA && /Security notice/.test(message.subject));
+  assert.equal(toldAmira.length, 1);
+  assert.match(toldAmira[0]?.text ?? '', /Global Connect staff gave a person access to a company you administer: Chidi Eze \(creator\) in Northfield Trading Ltd\.\nIf you do not know this person or did not ask for this, tell Global Connect at once\./);
+  assert.doesNotMatch(toldAmira[0]?.text ?? '', /https?:|chidi@|tideway\.example/);
+  assert.ok((await h.notifier.list('usr_amira')).items.some((item) => item.category === 'security' && /Chidi Eze \(creator\) in Northfield Trading Ltd/.test(item.body)));
+  assert.deepEqual((await audit('system.client.company_admins_told')).map((entry) => [entry.detail.kind, entry.detail.admins]).reverse(), [['company_access_given', '0'], ['company_activation_sent', '0'], ['company_access_given', '1']]);
+  // ...and when an activation link is sent to somebody in their company.
+  await h.stores.directory.saveUser({ id: 'usr_new', email: 'new.person@northfield.example', name: 'New Person', passwordHash: null, totpSecret: null, lastTotpStep: 0, recoveryCodeHashes: [], activatedAt: null });
+  await h.stores.directory.setMembership({ userId: 'usr_new', companyId: 'co_northfield', role: 'approver' });
+  await alone('/ops/users/usr_new/activation-link', {}, true);
+  assert.match(h.outbox.sent.filter((message) => message.to === AMIRA).at(-1)?.text ?? '', /Global Connect staff sent an activation link, by email, to a person in a company you administer: New Person \(approver\) in Northfield Trading Ltd\. Once they have used it they can sign in\./);
+  // DISABLED and RE-ENABLED: both reported, neither takes the password.
   await alone(`/ops/users/${userId}/disable`, {}, false);
   await alone(`/ops/users/${userId}/enable`, {}, false);
   // THE PAYMENT-APPROVAL RULE of a company: password.
@@ -2247,22 +2509,26 @@ singlePerson('SINGLE-PERSON MODE: one member of staff, alone, carries out every 
   // NO REQUEST WAS EVER MADE, and nothing waits for anybody.
   assert.equal((await h.stores.ops.approvals.list()).length, 0);
   // ON RECORD AND REPORTED: every high-impact action, in order, under one audit action...
-  assert.deepEqual(await overseen(), ['company.create', 'client.create', 'client.activation_link', 'client.membership.set', 'client.enable', 'company.approvals', 'company.margin', 'company.edit', 'client.reset_authenticator', 'staff.invite', 'staff.role', 'staff.disable']);
+  const EXPECTED = ['company.create', 'client.create', 'client.activation_link', 'client.membership.set', 'client.activation_link', 'client.disable', 'client.enable', 'company.approvals', 'company.margin', 'company.edit', 'client.reset_authenticator', 'staff.invite', 'staff.role', 'staff.disable'];
+  assert.deepEqual(await overseen(), EXPECTED);
   for (const entry of await audit('ops.oversight')) assert.deepEqual([entry.actor.label, entry.outcome, entry.detail.notice], [admin.email, 'success', 'queued for 1 oversight address']);
   // ...and a notice of each was sent to the oversight address: who, what, when; no link, no code.
   await h.mail.pump();
   const sent = notices();
   const queued = (await h.stores.mail.list()).filter((row) => row.template === 'ops.oversight');
-  assert.equal(queued.length, 12);
+  assert.equal(queued.length, EXPECTED.length);
   assert.ok(queued.every((row) => row.class === 'security'));
-  assert.equal(sent.length, 12, 'twelve in the hour: the security class allows that, whatever else was sent');
+  // FOURTEEN IN THE HOUR, all sent at once: an oversight notice is never held back by an allowance (security mail to one
+  // address is otherwise 12 an hour), so doing a dozen things first does not delay the notice of the thirteenth.
+  assert.equal(sent.length, EXPECTED.length);
+  assert.ok(queued.every((row) => row.status === 'sent' && !row.deferred));
   for (const message of sent) {
     assert.equal(message.subject, 'Global Connect ops: a high-impact change was made');
     assert.match(message.text, new RegExp(`\\nBy: admin\\[@\\]globalconnect\\[\\.\\]example \\(alone: the console is in single-person mode\\)\\nWhen: 2026-`));
     assert.doesNotMatch(`${message.text}${message.html}`, /https?:|<a |code=|[A-Z2-7]{5}-[A-Z2-7]{5}-/);
   }
   assert.match(sent[1]?.text ?? '', /What: Create client user Chidi Eze/);
-  assert.match(sent[6]?.text ?? '', /What: Change the FX margin for company “Tideway Ltd” \([\w-]+\) FROM default 0\.50%; forwards as spot \(the server default\) TO default 0\.75%; forwards as spot\./);
+  assert.match(sent[8]?.text ?? '', /What: Change the FX margin for company “Tideway Ltd” \([\w-]+\) TO default 0\.75%; forwards as spot \(was default 0\.50%; forwards as spot, the server default\)\./);
   // ORDINARY MAIL VOLUME CANNOT HOLD ONE BACK: the same address has had far more ordinary notifications than it is sent in an hour.
   for (let n = 0; n < 6; n += 1) await h.mail.enqueue({ to: DIRECTOR, template: 'notification.digest', data: {}, key: `flood:${n}`, category: 'payments' } as never);
   h.clock.advance(61 * 60_000);
@@ -2270,7 +2536,7 @@ singlePerson('SINGLE-PERSON MODE: one member of staff, alone, carries out every 
   await admin.browser.get('/ops/users');
   for (let n = 0; n < 6; n += 1) await h.mail.enqueue({ to: DIRECTOR, template: 'notification', data: { name: 'x', kind: 'payment_sent', note: { amount: '1.00', currency: 'GBP', payee: 'P' } }, key: `flood2:${n}`, category: 'payments' } as never);
   const before = notices().filter((message) => /high-impact/.test(message.subject)).length;
-  await alone('/ops/users/usr_ben/activation-link', {}, false);
+  await alone('/ops/users/usr_ben/activation-link', {}, true);
   assert.equal(notices().filter((message) => /high-impact/.test(message.subject)).length, before + 1);
   // The list of the week's high-impact changes is on the first page for everyone, and no standing warning: an oversight address is set.
   const home = (await admin.browser.get('/ops/users')).body;
@@ -2323,7 +2589,7 @@ twoPerson('TWO-PERSON MODE still enforces what it did, margins included: a margi
   assert.match(asked.location, /^\/ops\/approvals\/req_[\w-]+\?done=requested$/);
   const id = idOf(asked.location);
   assert.equal(await h.stores.margins.get('co_northfield'), null);
-  assert.match((await h.stores.ops.approvals.get(id))?.summary ?? '', /FROM default 0\.50%; forwards as spot \(the server default\) TO default 0\.80%; forwards as spot\. Worked example at the provider’s rate when this was requested: /);
+  assert.match((await h.stores.ops.approvals.get(id))?.summary ?? '', /TO default 0\.80%; forwards as spot \(was default 0\.50%; forwards as spot, the server default\)\. Worked example at the provider’s rate when this was requested: /);
   // Not the requester, not another ops user; an ops admin, and only with their password.
   assert.equal((await olu.act(`/ops/approvals/${id}/approve`)).status, 403);
   assert.equal((await pat.act(`/ops/approvals/${id}/approve`)).status, 403);
