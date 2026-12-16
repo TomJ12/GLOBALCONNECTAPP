@@ -85,3 +85,8 @@ jest.mock('react-native-reanimated', () => {
     Easing,
   };
 });
+
+// What one test told the app about a screen reader or reduce-motion is not carried into the next.
+afterEach(() => {
+  (jest.requireActual('@/lib/motion') as { forgetAccessibilitySettingsForTests: () => void }).forgetAccessibilitySettingsForTests();
+});

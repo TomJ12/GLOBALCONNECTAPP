@@ -18,6 +18,12 @@ const ask = (read: () => Promise<boolean>, event: Setting): Promise<boolean> =>
 void ask(readReduceMotion, 'reduceMotionChanged');
 void ask(readScreenReader, 'screenReaderChanged');
 
+/** TESTS ONLY: forget what the device said, so that one test's settings are not the next test's first frame. */
+export function forgetAccessibilitySettingsForTests(): void {
+  known.reduceMotionChanged = false;
+  known.screenReaderChanged = false;
+}
+
 /** One accessibility setting of the device, kept up to date. */
 function useAccessibilitySetting(read: () => Promise<boolean>, event: Setting): boolean {
   const [on, setOn] = useState(known[event]);

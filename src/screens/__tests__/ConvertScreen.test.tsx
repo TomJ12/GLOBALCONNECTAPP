@@ -58,6 +58,15 @@ describe('ConvertScreen', () => {
     expect(await screen.findByText('Exchange complete')).toBeOnTheScreen();
     expect(screen.getByTestId('convert-result-buy')).toHaveTextContent('$32,500.00');
     expect(await screen.findByText('$90,391.00')).toBeOnTheScreen();
+    // The result: the tick, the rate, both balances (which roll to their new figures) and the way on from here.
+    expect(screen.getByTestId('result-badge-tick')).toBeOnTheScreen();
+    expect(screen.getByText('from £25,000.00')).toBeOnTheScreen();
+    expect(screen.getByText('Your rate · 1 GBP = 1.3000 USD')).toBeOnTheScreen();
+    expect(await screen.findByText('£76,964.00')).toBeOnTheScreen();
+    expect(screen.getByTestId('convert-balance-bought').props.accessibilityLabel).toBe('$90,391.00');
+    expect(screen.getByTestId('convert-balance-sold').props.accessibilityLabel).toBe('£76,964.00');
+    expect(screen.queryByTestId('route-panel')).not.toBeOnTheScreen();
+    expect(screen.getByRole('button', { name: 'Pay someone in USD' })).toBeOnTheScreen();
     expect(await gbpBalance()).toBe('76964.00');
 
     await fireEvent.press(screen.getByTestId('convert-done'));
