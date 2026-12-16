@@ -1,5 +1,5 @@
-import { useRouter } from 'expo-router';
-import { CircleAlert, CircleCheck, Clock, Plus } from 'lucide-react-native';
+import { useLocalSearchParams, useRouter } from 'expo-router';
+import { Plus } from 'lucide-react-native';
 import { useState } from 'react';
 import { StyleSheet, View } from 'react-native';
 
@@ -12,14 +12,17 @@ import { Avatar, DetailRow, ListRow } from '@/components/Bits';
 import { Button } from '@/components/Button';
 import { Card, Divider } from '@/components/Card';
 import { Header } from '@/components/Header';
+import { HoldToSendButton } from '@/components/HoldToSendButton';
 import { QueryState } from '@/components/QueryState';
+import { ResultButton, ResultCard, ResultNote, ResultRow, ResultScreen, ResultWarning } from '@/components/result/ResultScreen';
+import { RoutePanel } from '@/components/result/RoutePanel';
 import { Screen } from '@/components/Screen';
 import { SkeletonList } from '@/components/Skeleton';
 import { EmptyState, InlineMessage } from '@/components/StateViews';
 import { TextField } from '@/components/TextField';
 import { outcomeCheckTiming } from '@/config/app';
 import { disclosures } from '@/config/disclosures';
-import { useBalances, useBeneficiaries, useCreatePayment, useFindPaymentByKey } from '@/hooks/queries';
+import { useAccountDetails, useBalances, useBeneficiaries, useCreatePayment, useFindPaymentByKey } from '@/hooks/queries';
 import { useOutcomeCheck, type OutcomeResolution } from '@/hooks/useOutcomeCheck';
 import { useSingleFlight } from '@/hooks/useSingleFlight';
 import { confirmAction } from '@/lib/confirmAction';
@@ -27,6 +30,8 @@ import { newIdempotencyKey } from '@/lib/ids';
 import { amountInputMessage, compareAmounts, formatMoney, readAmountInput } from '@/lib/money';
 import { useIsOnline } from '@/lib/online';
 import { paymentMatchesRequest, type PaymentFacts } from '@/lib/paymentMatch';
+import { paymentVisual, routeProgress, type PaymentVisual } from '@/lib/paymentVisual';
+import { accountCountryCode, countryName, routeCountries } from '@/lib/route';
 import { colors, spacing } from '@/theme';
 
 import { describeBeneficiaryAccount, listNames } from './shared';
@@ -80,8 +85,18 @@ export function heldPaymentCopy(payment: Payment): { body: string; tone: 'warnin
   };
 }
 
+/** The short word in the middle of the route panel, for each picture. "Sent" only for a payment that was sent. */
+export function routeLabel(visual: PaymentVisual, approvals: { done: number; required: number } | null): string {
+  if (visual.kind === 'tick') return visual.sent ? 'Sent' : 'On its way';
+  if (visual.kind === 'checking') return 'Checking';
+  return approvals ? `${approvals.done} of ${approvals.required} ${approvals.required === 1 ? 'approval' : 'approvals'}` : 'Not sent yet';
+}
+
 export function NewPaymentScreen() {
   const router = useRouter();
+  /** Opened from an exchange ("Pay someone in EUR"): payees in that currency are listed first. */
+  const params = useLocalSearchParams<{ currency?: string }>();
+  const preferred = typeof params.currency === 'string' ? params.currency.toUpperCase() : null;
   const beneficiaries = useBeneficiaries();
   const balances = useBalances();
   const createPayment = useCreatePayment();
@@ -126,6 +141,8 @@ export function NewPaymentScreen() {
   const outcomeUnknown = outcome.blocked;
 
   const currency = payee?.currency ?? 'GBP';
+  // Where the account this is paid from is held: for the route shown with the result. Asked once a payee is chosen.
+  const accountDetails = useAccountDetails(payee ? payee.currency : null);
   const read = readAmountInput(amountText, currency);
   const amount = read.ok ? read.amount : null;
   const balance = balances.data?.find((item) => item.currency === currency);
@@ -237,36 +254,47 @@ export function NewPaymentScreen() {
     const heldCopy = heldPaymentCopy(result);
     const copy = { ...paymentOutcomeCopy(result.status), ...heldCopy };
     const mismatch = sent !== null && !paymentMatchesRequest(result, sent);
-    const Icon = copy.tone === 'positive' ? CircleCheck : copy.tone === 'warning' ? Clock : CircleAlert;
-    const iconColor = copy.tone === 'positive' ? colors.positive : copy.tone === 'warning' ? colors.warningAccent : colors.danger;
+    // WHICH PICTURE: from the state the backend reported, and nothing else (lib/paymentVisual.ts).
+    const visual = paymentVisual(result);
+    const progress = routeProgress(visual);
+    const hold = result.held;
+    const approvals = hold ? { done: hold.approvals.length, required: hold.approvalsRequired } : null;
+    // The route: the account's country to the payee's. Only when both are known, different, and the payee is the one chosen here.
+    const countries = payee && payee.id === result.beneficiaryId ? routeCountries(accountCountryCode(accountDetails.data), payee.bankCountry) : null;
+    const viewPayments = () => router.replace('/payments');
     return (
-      <Screen header={<Header title={copy.header} leading="close" onLeadingPress={close} />} footer={<Button label="Done" onPress={close} />}>
-        <Card style={styles.outcome}>
-          <Icon color={iconColor} size={48} />
-          <AppText variant="heading" align="center" accessibilityRole="header" accessibilityLiveRegion="polite" testID="payment-outcome-title">
-            {copy.title}
-          </AppText>
-          <AppText variant="amount" align="center" adjustsFontSizeToFit numberOfLines={1} testID="payment-outcome-amount">
-            {formatMoney(result.amount, result.currency)}
-          </AppText>
-          <AppText tone="muted" align="center">{`To ${result.beneficiaryName ?? payee?.name ?? 'your payee'}, reference ${result.reference}`}</AppText>
-          <AppText align="center">{copy.body}</AppText>
-        </Card>
+      <ResultScreen
+        kind={visual.kind}
+        title={copy.title}
+        titleTestID="payment-outcome-title"
+        amount={formatMoney(result.amount, result.currency)}
+        amountTestID="payment-outcome-amount"
+        caption={`to ${result.beneficiaryName ?? payee?.name ?? 'your payee'}`}
+        onClose={close}
+        testID="payment-outcome"
+        footer={
+          <>
+            <ResultButton label="Done" onPress={close} testID="payment-outcome-done" />
+            <ResultButton label="View payments" variant="link" onPress={viewPayments} />
+          </>
+        }
+      >
         {mismatch ? (
-          <InlineMessage tone="danger">
-            These details are different from the payment you confirmed. What is shown here is what was created. Contact support before sending anything else.
-          </InlineMessage>
+          <ResultWarning>These details are different from the payment you confirmed. What is shown here is what was created. Contact support before sending anything else.</ResultWarning>
         ) : null}
-        <Card padded={false}>
-          <DetailRow label="Payment ID" value={result.shortReference} />
-          {copy.tone === 'positive' ? (
-            <>
-              <Divider />
-              <DetailRow label="Arrives" value={disclosures.deliveryEstimate} />
-            </>
-          ) : null}
-        </Card>
-      </Screen>
+        {progress ? <RoutePanel countries={countries} progress={progress} label={routeLabel(visual, approvals)} /> : null}
+        <ResultCard>
+          <ResultRow first label="Reference" value={result.reference} />
+          <ResultRow label="Payment ID" value={result.shortReference} />
+          {visual.kind === 'waiting' && approvals ? <ResultRow label="Approvals" value={`${approvals.done} of ${approvals.required}`} testID="payment-outcome-approvals" /> : null}
+          {visual.kind === 'tick' ? <ResultRow label="Arrives" value={disclosures.deliveryEstimate} /> : null}
+        </ResultCard>
+        <ResultNote strong testID="payment-outcome-body">
+          {copy.body}
+        </ResultNote>
+        {visual.kind === 'waiting' ? <ResultNote>Nothing has left your account yet.</ResultNote> : null}
+        {visual.kind === 'checking' ? <ResultNote>Please do not send this payment again.</ResultNote> : null}
+      </ResultScreen>
     );
   }
 
@@ -299,7 +327,7 @@ export function NewPaymentScreen() {
         >
           {(data) => (
             <Card padded={false}>
-              {data.items.map((beneficiary, index) => (
+              {(preferred ? [...data.items.filter((item) => item.currency === preferred), ...data.items.filter((item) => item.currency !== preferred)] : data.items).map((beneficiary, index) => (
                 <View key={beneficiary.id}>
                   {index > 0 ? <Divider /> : null}
                   <ListRow
@@ -368,13 +396,9 @@ export function NewPaymentScreen() {
     <Screen
       header={<Header title="Review payment" onLeadingPress={send.busy ? () => undefined : back} />}
       footer={
-        <Button
-          label="Send payment"
-          onPress={send.run}
-          loading={send.busy}
-          disabled={!online || amount === null || amountError !== null}
-          testID="send-payment"
-        />
+        // Held down for about a second to send; an ordinary button for anyone using a screen reader or reduce-motion.
+        // Either way it does what the button did: asks for confirmation, then the authenticator code.
+        <HoldToSendButton onSend={send.run} loading={send.busy} disabled={!online || amount === null || amountError !== null} testID="send-payment" />
       }
     >
       <Card style={styles.center}>
@@ -394,6 +418,10 @@ export function NewPaymentScreen() {
           accessibilityLabel={`To ${payee.name}, ${describeBeneficiaryAccount(payee)}`}
         />
         <Divider />
+        <DetailRow label="Payee country" value={countryName(payee.bankCountry) ?? payee.bankCountry} />
+        <Divider />
+        <DetailRow label="From" value={`${currency} balance`} />
+        <Divider />
         <DetailRow label="Reference" value={trimmedReference} />
         <Divider />
         <DetailRow label="Route" value={disclosures.paymentRoute} />
@@ -410,5 +438,4 @@ export function NewPaymentScreen() {
 
 const styles = StyleSheet.create({
   center: { alignItems: 'center', gap: spacing.xs, paddingVertical: spacing.xl },
-  outcome: { alignItems: 'center', gap: spacing.md, paddingVertical: spacing.xxl },
 });

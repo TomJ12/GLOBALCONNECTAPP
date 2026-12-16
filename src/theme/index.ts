@@ -31,6 +31,28 @@ export const colors = {
   disabledText: '#334155',
 } as const;
 
+/**
+ * THE RESULT SCREENS (an exchange completed, what became of a payment) are navy. Only those moments: the rest of
+ * the app is light, and there is no dark mode. Values from the approved designs.
+ */
+export const resultColors = {
+  ground: '#0F172A',
+  card: '#16233A',
+  line: '#2A3A52',
+  ink: '#F8FAFC',
+  muted: '#A8B5C8',
+  /** The close button and the rate pill. */
+  raised: '#1E2C44',
+  badge: '#2563EB',
+  badgeWaiting: '#B45309',
+  waitingAccent: '#FCD34D',
+  link: '#93C5FD',
+  route: '#60A5FA',
+  button: '#FFFFFF',
+  buttonText: '#0F172A',
+  buttonPressed: '#E2E8F0',
+} as const;
+
 export const fonts = {
   regular: 'Inter_400Regular',
   medium: 'Inter_500Medium',

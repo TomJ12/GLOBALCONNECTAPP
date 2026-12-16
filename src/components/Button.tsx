@@ -63,6 +63,8 @@ export function Button({
       testID={testID}
       style={({ pressed }) => [
         styles.base,
+        // A button gives a little under the finger.
+        pressed && !blocked ? styles.pressed : null,
         { backgroundColor: disabled ? colors.disabledBg : pressed ? BACKGROUND[variant].pressed : BACKGROUND[variant].rest },
         variant === 'danger' && !disabled ? styles.dangerBorder : null,
         variant === 'onDark' && !disabled ? styles.onDarkBorder : null,
@@ -93,6 +95,7 @@ const styles = StyleSheet.create({
     paddingVertical: spacing.sm,
     alignSelf: 'stretch',
   },
+  pressed: { transform: [{ scale: 0.97 }] },
   content: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: spacing.sm },
   label: { fontFamily: fonts.semibold, fontSize: fontSizes.bodyLarge, lineHeight: 22, textAlign: 'center', flexShrink: 1 },
   dangerBorder: { borderWidth: 1.5, borderColor: colors.danger },

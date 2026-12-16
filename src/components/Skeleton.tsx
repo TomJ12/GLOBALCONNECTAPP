@@ -1,11 +1,27 @@
+import { useEffect } from 'react';
 import { StyleSheet, View, type DimensionValue, type StyleProp, type ViewStyle } from 'react-native';
+import Animated, { Easing, cancelAnimation, useAnimatedStyle, useSharedValue, withRepeat, withTiming } from 'react-native-reanimated';
+
+import { useReduceMotion } from '@/lib/motion';
 
 import { colors, radii, spacing } from '@/theme';
 
 import { Card } from './Card';
 
+/** A grey block standing in for content that is loading. It breathes gently, and is still with reduce-motion. */
 export function SkeletonBlock({ width = '100%', height = 16, style }: { width?: DimensionValue; height?: number; style?: StyleProp<ViewStyle> }) {
-  return <View style={[styles.block, { width, height }, style]} />;
+  const still = useReduceMotion();
+  const pulse = useSharedValue(1);
+  useEffect(() => {
+    if (still) {
+      pulse.set(1);
+      return;
+    }
+    pulse.set(withRepeat(withTiming(0.55, { duration: 800, easing: Easing.inOut(Easing.quad) }), -1, true));
+    return () => cancelAnimation(pulse);
+  }, [still, pulse]);
+  const animated = useAnimatedStyle(() => ({ opacity: pulse.get() }));
+  return <Animated.View style={[styles.block, { width, height }, style, animated]} />;
 }
 
 /** Placeholder rows shown while a list loads. Announced once as "Loading". */

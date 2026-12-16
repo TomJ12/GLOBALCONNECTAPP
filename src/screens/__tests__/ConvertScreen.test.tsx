@@ -55,7 +55,7 @@ describe('ConvertScreen', () => {
     await fireEvent.press(submit);
     await confirmDialog();
 
-    expect(await screen.findByText('Conversion complete')).toBeOnTheScreen();
+    expect(await screen.findByText('Exchange complete')).toBeOnTheScreen();
     expect(screen.getByTestId('convert-result-buy')).toHaveTextContent('$32,500.00');
     expect(await screen.findByText('$90,391.00')).toBeOnTheScreen();
     expect(await gbpBalance()).toBe('76964.00');
@@ -71,7 +71,7 @@ describe('ConvertScreen', () => {
     await fireEvent.press(await screen.findByRole('button', { name: 'Convert £100.00' }));
     await fireEvent.press(await screen.findByTestId('confirm-dialog-cancel'));
     await waitFor(() => expect(screen.getByTestId('convert-submit')).toBeEnabled());
-    expect(screen.queryByText('Conversion complete')).not.toBeOnTheScreen();
+    expect(screen.queryByText('Exchange complete')).not.toBeOnTheScreen();
     expect(await gbpBalance()).toBe('101964.00');
   });
 
@@ -86,7 +86,7 @@ describe('ConvertScreen', () => {
       fireEvent.press(submit);
       fireEvent.press(submit);
     });
-    expect(await screen.findByText('Conversion complete')).toBeOnTheScreen();
+    expect(await screen.findByText('Exchange complete')).toBeOnTheScreen();
     expect(bookSpy).toHaveBeenCalledTimes(1);
     expect(await gbpBalance()).toBe('100964.00');
   });
@@ -167,7 +167,7 @@ describe('ConvertScreen', () => {
     expect(await screen.findByText(/Too many requests/)).toBeOnTheScreen();
     setControls({ forcedError: 'none' });
     expect(await gbpBalance()).toBe('101964.00');
-    expect(screen.queryByText('Conversion complete')).not.toBeOnTheScreen();
+    expect(screen.queryByText('Exchange complete')).not.toBeOnTheScreen();
   });
 
   it('books a forward with a settlement date and leaves balances alone', async () => {
@@ -209,7 +209,7 @@ describe('ConvertScreen', () => {
     expect(screen.queryByTestId('convert-submit')).not.toBeOnTheScreen();
 
     setControls({ forcedError: 'none' });
-    expect(await screen.findByText('Conversion complete')).toBeOnTheScreen();
+    expect(await screen.findByText('Exchange complete')).toBeOnTheScreen();
     expect(screen.getByTestId('convert-result-buy')).toHaveTextContent('$1,300.00');
     expect(bookSpy).toHaveBeenCalledTimes(1);
     expect(await gbpBalance()).toBe('100964.00');
@@ -228,7 +228,7 @@ describe('ConvertScreen', () => {
     await waitFor(() => expect(screen.getByTestId('convert-submit')).toBeEnabled());
     await fireEvent.press(screen.getByTestId('convert-submit'));
     await confirmDialog();
-    expect(await screen.findByText('Conversion complete')).toBeOnTheScreen();
+    expect(await screen.findByText('Exchange complete')).toBeOnTheScreen();
 
     const [first, second] = bookSpy.mock.calls.map(([request]) => request);
     expect(first?.quote.id).not.toBe(second?.quote.id);
@@ -240,7 +240,7 @@ describe('ConvertScreen', () => {
     await typeSellAmount('1000');
     await fireEvent.press(await screen.findByRole('button', { name: 'Convert £1,000.00' }));
     await confirmDialog();
-    await screen.findByText('Conversion complete');
+    await screen.findByText('Exchange complete');
     expect(bookSpy.mock.calls[2]?.[0].idempotencyKey).not.toBe(second?.idempotencyKey);
     expect(await gbpBalance()).toBe('99964.00');
   });
@@ -265,7 +265,7 @@ describe('ConvertScreen', () => {
     expect(screen.queryByText(/Nothing was converted|found no record/)).not.toBeOnTheScreen();
 
     // Then it lands, and the next check finds it.
-    expect(await screen.findByText('Conversion complete', undefined, { timeout: 3000 })).toBeOnTheScreen();
+    expect(await screen.findByText('Exchange complete', undefined, { timeout: 3000 })).toBeOnTheScreen();
     expect(bookSpy).toHaveBeenCalledTimes(1);
     expect(await gbpBalance()).toBe('100964.00');
   });
@@ -316,7 +316,7 @@ describe('ConvertScreen', () => {
     // Reopen: the pending attempt is found and reconciled before anything else is possible.
     firstSpy.mockClear();
     await renderScreen(<ConvertScreen />);
-    expect(await screen.findByText('Conversion complete')).toBeOnTheScreen();
+    expect(await screen.findByText('Exchange complete')).toBeOnTheScreen();
     expect(firstSpy).not.toHaveBeenCalled();
     expect(await gbpBalance()).toBe('100964.00');
     expect(await AsyncStorage.getItem(storageKey)).toBeNull();

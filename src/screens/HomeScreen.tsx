@@ -4,6 +4,7 @@ import type { ReactNode } from 'react';
 import { Pressable, StyleSheet, View } from 'react-native';
 
 import type { Balance, PendingApproval } from '@/api/types';
+import { AnimatedBalance } from '@/components/AnimatedBalance';
 import { AppText } from '@/components/AppText';
 import { Avatar, IconCircle, ListRow, SampleDataPill, SectionHeader } from '@/components/Bits';
 import { Card, Divider } from '@/components/Card';
@@ -222,7 +223,7 @@ export function HomeScreen() {
                     accessibilityLabel={`${currencyName(balance.currency)} account, balance ${formatMoney(balance.amount, balance.currency)}`}
                     accessibilityHint="Shows account details"
                     testID={`balance-${balance.currency}`}
-                    trailing={<AppText variant="title">{formatMoney(balance.amount, balance.currency, { withSymbol: false })}</AppText>}
+                    trailing={<AnimatedBalance amount={balance.amount} currency={balance.currency} withSymbol={false} testID={`balance-amount-${balance.currency}`} />}
                   />
                 </View>
               ))}

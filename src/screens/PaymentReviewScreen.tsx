@@ -1,6 +1,6 @@
 import { useLocalSearchParams, useRouter } from 'expo-router';
-import { Check, CircleAlert, CircleCheck, Clock } from 'lucide-react-native';
-import { useCallback, useEffect, useState } from 'react';
+import { Check, CircleCheck, Clock } from 'lucide-react-native';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { StyleSheet, View } from 'react-native';
 
 import { toProviderError } from '@/api/errors';
@@ -11,29 +11,53 @@ import { Button } from '@/components/Button';
 import { Card, Divider } from '@/components/Card';
 import { Header } from '@/components/Header';
 import { QueryState } from '@/components/QueryState';
+import { ResultButton, ResultCard, ResultNote, ResultRow, ResultScreen } from '@/components/result/ResultScreen';
+import { RoutePanel } from '@/components/result/RoutePanel';
 import { Screen } from '@/components/Screen';
 import { TextField } from '@/components/TextField';
 import { SkeletonCard, SkeletonList } from '@/components/Skeleton';
 import { EmptyState, InlineMessage } from '@/components/StateViews';
 import { outcomeCheckTiming } from '@/config/app';
 import { disclosures } from '@/config/disclosures';
-import { useApprovePayment, useBalances, useCancelPayment, usePendingApprovals, useRejectPayment } from '@/hooks/queries';
+import { useAccountDetails, useApprovePayment, useBalances, useCancelPayment, usePendingApprovals, useRejectPayment } from '@/hooks/queries';
 import { useSingleFlight } from '@/hooks/useSingleFlight';
 import { confirmAction } from '@/lib/confirmAction';
 import { formatDate, formatDateTime, formatRelativeDay } from '@/lib/dates';
 import { compareAmounts, formatMoney } from '@/lib/money';
 import { useIsOnline } from '@/lib/online';
+import { paymentVisual, routeProgress, type PaymentVisual } from '@/lib/paymentVisual';
+import { accountCountryCode, routeCountries, type PaymentRouteCountries } from '@/lib/route';
 import { formatSortCode } from '@/lib/validation';
 import { colors, spacing } from '@/theme';
 
 import { describeBeneficiaryAccount, listNames, maskAccountIdentifier } from './shared';
 
+/** What every outcome carries for the result screen: the reference, the route's two ends (null: no route is shown) and how many approvals the payment needs, when that is known. */
+interface OutcomeFacts {
+  amount: string;
+  payee: string;
+  reference?: string;
+  countries?: PaymentRouteCountries | null;
+  approvalsRequired?: number | null;
+}
 export type ReviewOutcome =
-  | { kind: 'approved'; amount: string; payee: string; result: ApprovalResult }
-  | { kind: 'rejected'; amount: string; payee: string }
-  | { kind: 'cancelled'; amount: string; payee: string }
+  | ({ kind: 'approved'; result: ApprovalResult } & OutcomeFacts)
+  | ({ kind: 'rejected' } & OutcomeFacts)
+  | ({ kind: 'cancelled' } & OutcomeFacts)
   /** We could not read the answer, and the payment has since left the pending list. We do not know why. */
-  | { kind: 'no_longer_pending'; attempted: Decision; amount: string; payee: string };
+  | ({ kind: 'no_longer_pending'; attempted: Decision } & OutcomeFacts);
+
+/**
+ * Which picture an outcome of the review screen gets (lib/paymentVisual.ts). An approval is a tick ONLY when the
+ * backend says the payment is now with the provider; one that still needs approvals is the clock; an answer we
+ * could not read is the ring; a rejection or a cancellation is the plain stop mark.
+ */
+export function reviewOutcomeVisual(outcome: ReviewOutcome): PaymentVisual {
+  if (outcome.kind === 'rejected' || outcome.kind === 'cancelled') return { kind: 'stopped', sent: false };
+  if (outcome.kind === 'no_longer_pending') return { kind: 'checking', sent: false };
+  if (outcome.result.approvalsRemaining > 0) return { kind: 'waiting', sent: false };
+  return paymentVisual({ status: outcome.result.status });
+}
 
 type Decision = 'approve' | 'reject' | 'cancel';
 /** The server's own limit. */
@@ -136,6 +160,15 @@ function Review({ approval, onOutcome }: { approval: PendingApproval; onOutcome:
   const available = balances.data ? (balance?.amount ?? '0') : null;
   const insufficient = available !== null && compareAmounts(payment.amount, available) > 0;
   const accountLine = beneficiary ? describeBeneficiaryAccount(beneficiary) : null;
+  // For the route shown with the result: where the account it is paid from is held, and the payee's country.
+  const accountDetails = useAccountDetails(payment.currency);
+  const fromCountry = accountCountryCode(accountDetails.data);
+  const toCountry = beneficiary?.bankCountry ?? null;
+  const approvalsRequired = hold ? hold.approvalsRequired : null;
+  const facts = useMemo(
+    () => ({ amount, payee, reference: payment.reference, countries: routeCountries(fromCountry, toCountry), approvalsRequired }),
+    [amount, payee, payment.reference, fromCountry, toCountry, approvalsRequired],
+  );
 
   /**
    * After an answer we could not read, ask the backend what is true, and keep
@@ -152,16 +185,16 @@ function Review({ approval, onOutcome }: { approval: PendingApproval; onOutcome:
       if (!current) {
         // Gone from the pending list. That does not say WHO did WHAT, so the outcome does not claim it.
         setUnresolved(null);
-        onOutcome({ kind: 'no_longer_pending', attempted: pending.kind, amount, payee });
+        onOutcome({ kind: 'no_longer_pending', attempted: pending.kind, ...facts });
       } else if (pending.kind === 'approve' && current.approvalsRemaining < approval.approvalsRemaining) {
         setUnresolved(null);
-        onOutcome({ kind: 'approved', amount, payee, result: { status: 'awaiting_approval', approvalsRemaining: current.approvalsRemaining } });
+        onOutcome({ kind: 'approved', ...facts, result: { status: 'awaiting_approval', approvalsRemaining: current.approvalsRemaining } });
       } else if (Date.now() - pending.startedAt >= outcomeCheckTiming.windowMs) {
         setUnresolved(null);
         setError(`We kept checking for ${windowSeconds} seconds and this payment is still waiting for approval. Look at it again before you retry.`);
       }
     },
-    [refetch, payment.id, approval.approvalsRemaining, amount, payee, onOutcome, windowSeconds],
+    [refetch, payment.id, approval.approvalsRemaining, facts, onOutcome, windowSeconds],
   );
 
   useEffect(() => {
@@ -226,13 +259,13 @@ function Review({ approval, onOutcome }: { approval: PendingApproval; onOutcome:
     const startedAt = Date.now();
     try {
       if (kind === 'approve') {
-        onOutcome({ kind: 'approved', amount, payee, result: await approve.mutateAsync(payment.id) });
+        onOutcome({ kind: 'approved', ...facts, result: await approve.mutateAsync(payment.id) });
       } else if (kind === 'cancel') {
         await cancel.mutateAsync(payment.id);
-        onOutcome({ kind: 'cancelled', amount, payee });
+        onOutcome({ kind: 'cancelled', ...facts });
       } else {
         await reject.mutateAsync({ paymentId: payment.id, reason: hold ? rejectReason.trim() || undefined : undefined });
-        onOutcome({ kind: 'rejected', amount, payee });
+        onOutcome({ kind: 'rejected', ...facts });
       }
     } catch (caught) {
       const providerError = toProviderError(caught);
@@ -436,19 +469,51 @@ export function PaymentReviewScreen() {
           : outcome.kind === 'cancelled'
             ? { title: 'Cancelled', body: 'The payment was cancelled before it was sent. No money has left your account.', tone: 'positive' as const }
             : { title: 'Rejected', body: 'The payment was cancelled. No money has left your account.', tone: 'positive' as const };
-    const Icon = copy.tone === 'positive' ? CircleCheck : copy.tone === 'warning' ? Clock : CircleAlert;
-    const iconColor = outcome.kind === 'rejected' || outcome.kind === 'cancelled' ? colors.textMuted : copy.tone === 'positive' ? colors.positive : copy.tone === 'warning' ? colors.warningAccent : colors.danger;
+    const visual = reviewOutcomeVisual(outcome);
+    const progress = routeProgress(visual);
+    // "n of m approvals", when the payment says how many it needs.
+    const required = outcome.approvalsRequired ?? null;
+    const remaining = outcome.kind === 'approved' ? outcome.result.approvalsRemaining : 0;
+    const approvals = visual.kind === 'waiting' && required !== null && required >= remaining ? { done: required - remaining, required } : null;
+    const label =
+      visual.kind === 'tick'
+        ? visual.sent
+          ? 'Sent'
+          : 'On its way'
+        : visual.kind === 'checking'
+          ? 'Checking'
+          : approvals
+            ? `${approvals.done} of ${approvals.required} ${approvals.required === 1 ? 'approval' : 'approvals'}`
+            : `${Math.max(1, remaining)} more needed`;
     return (
-      <Screen header={<Header title={copy.title} leading="close" onLeadingPress={done} />} footer={<Button label="Done" onPress={done} />}>
-        <Card style={styles.outcome}>
-          <Icon color={iconColor} size={48} />
-          <AppText variant="heading" align="center" accessibilityRole="header" accessibilityLiveRegion="polite" testID="review-outcome-title">
-            {copy.title}
-          </AppText>
-          <AppText tone="muted" align="center">{`${outcome.amount} to ${outcome.payee}`}</AppText>
-          <AppText align="center">{copy.body}</AppText>
-        </Card>
-      </Screen>
+      <ResultScreen
+        kind={visual.kind}
+        title={copy.title}
+        titleTestID="review-outcome-title"
+        amount={outcome.amount}
+        caption={`to ${outcome.payee}`}
+        onClose={done}
+        testID="review-outcome"
+        footer={
+          <>
+            <ResultButton label="Done" onPress={done} testID="review-outcome-done" />
+            <ResultButton label="View payments" variant="link" onPress={() => router.replace('/payments')} />
+          </>
+        }
+      >
+        {progress ? <RoutePanel countries={outcome.countries ?? null} progress={progress} label={label} /> : null}
+        {outcome.reference || approvals ? (
+          <ResultCard>
+            {outcome.reference ? <ResultRow first label="Reference" value={outcome.reference} /> : null}
+            {approvals ? <ResultRow first={!outcome.reference} label="Approvals" value={`${approvals.done} of ${approvals.required}`} /> : null}
+          </ResultCard>
+        ) : null}
+        <ResultNote strong testID="review-outcome-body">
+          {copy.body}
+        </ResultNote>
+        {visual.kind === 'waiting' ? <ResultNote>Nothing has left your account yet.</ResultNote> : null}
+        {visual.kind === 'checking' && outcome.kind === 'approved' ? <ResultNote>Please do not send this payment again.</ResultNote> : null}
+      </ResultScreen>
     );
   }
 
@@ -486,5 +551,4 @@ const styles = StyleSheet.create({
   payee: { flexDirection: 'row', alignItems: 'center', gap: spacing.md, padding: spacing.lg },
   grow: { flex: 1, minWidth: 0 },
   step: { flexDirection: 'row', alignItems: 'center', gap: spacing.md },
-  outcome: { alignItems: 'center', gap: spacing.md, paddingVertical: spacing.xxl },
 });

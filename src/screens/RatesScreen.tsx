@@ -12,6 +12,7 @@ import { ListRow, Pill, ProgressBar, SampleDataPill, SectionHeader } from '@/com
 import { Card, Divider } from '@/components/Card';
 import { Header } from '@/components/Header';
 import { QueryState } from '@/components/QueryState';
+import { RateFigure } from '@/components/RateFigure';
 import { Screen } from '@/components/Screen';
 import { SkeletonBlock, SkeletonList } from '@/components/Skeleton';
 import { Sparkline } from '@/components/Sparkline';
@@ -56,7 +57,7 @@ function RateRow({ base, quote }: { base: string; quote: string }) {
         <AppText variant="caption" tone="muted">
           {label}
         </AppText>
-        <AppText variant="title">{value}</AppText>
+        <RateFigure value={value} />
       </Pressable>
     );
     return (

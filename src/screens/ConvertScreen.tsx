@@ -1,5 +1,5 @@
 import { useIsFocused, useLocalSearchParams, useRouter } from 'expo-router';
-import { ArrowUpDown, CircleCheck, Clock } from 'lucide-react-native';
+import { ArrowUpDown, Clock } from 'lucide-react-native';
 import { useMemo, useState } from 'react';
 import { ActivityIndicator, Pressable, StyleSheet, View } from 'react-native';
 
@@ -13,6 +13,7 @@ import { Card, Divider } from '@/components/Card';
 import { ChipGroup, SegmentedControl } from '@/components/Controls';
 import { Header } from '@/components/Header';
 import { Screen } from '@/components/Screen';
+import { ResultBalanceRow, ResultButton, ResultCard, ResultNote, ResultRow, ResultScreen, ResultWarning } from '@/components/result/ResultScreen';
 import { InlineMessage } from '@/components/StateViews';
 import { FORWARD_TENORS_MONTHS, SUPPORTED_CURRENCIES, outcomeCheckTiming } from '@/config/app';
 import { disclosures } from '@/config/disclosures';
@@ -242,56 +243,54 @@ export function ConvertScreen() {
 
   if (result) {
     const isForward = result.kind === 'forward';
-    const balanceAfter = balances.data?.find((item) => item.currency === result.buyCurrency);
+    // The balances refresh behind this screen: the rows below roll to the new figures when they arrive. If they
+    // could not be refreshed they are left out, rather than showing the balances from before the exchange.
+    const balanceOf = (currency: string) => (balances.isRefetchError ? undefined : balances.data?.find((item) => item.currency === currency));
+    const [bought, sold] = [balanceOf(result.buyCurrency), balanceOf(result.sellCurrency)];
     // What was booked is not what was confirmed: the server says so (`differsFromQuote`), and the app checks for itself as well.
     const mismatch = result.differsFromQuote === true || (confirmedQuote !== null && !conversionMatchesQuote(result, confirmedQuote));
     return (
-      <Screen
-        edges={['top', 'left', 'right']}
-        header={<Header title={isForward ? 'Forward booked' : 'Converted'} leading="none" />}
+      <ResultScreen
+        kind="tick"
+        title={isForward ? 'Rate locked' : 'Exchange complete'}
+        amount={formatMoney(result.buyAmount, result.buyCurrency)}
+        amountTestID="convert-result-buy"
+        caption={
+          isForward
+            ? `You will buy this for ${formatMoney(result.sellAmount, result.sellCurrency)} on ${formatDate(result.settlementDate)}.`
+            : `from ${formatMoney(result.sellAmount, result.sellCurrency)}`
+        }
+        pill={`Your rate · 1 ${result.rateBase} = ${formatRate(result.rate)} ${result.rateQuote}`}
+        onClose={reset}
+        testID="convert-result"
         footer={
           <>
-            <Button label="Done" onPress={reset} testID="convert-done" />
-            <Button label="Go to Home" variant="ghost" onPress={() => { reset(); router.push('/'); }} />
+            <ResultButton label="Done" onPress={reset} testID="convert-done" />
+            {isForward ? (
+              <ResultButton label="Go to Home" variant="link" onPress={() => { reset(); router.push('/'); }} />
+            ) : (
+              <ResultButton
+                label={`Pay someone in ${result.buyCurrency}`}
+                variant="link"
+                onPress={() => {
+                  const currency = result.buyCurrency;
+                  reset();
+                  router.push({ pathname: '/payments/new', params: { currency } });
+                }}
+                testID="convert-pay"
+              />
+            )}
           </>
         }
       >
-        <Card style={styles.outcome}>
-          <CircleCheck color={colors.positive} size={48} />
-          <AppText variant="heading" align="center" accessibilityRole="header" accessibilityLiveRegion="polite">
-            {isForward ? 'Rate locked' : 'Conversion complete'}
-          </AppText>
-          <AppText variant="amount" align="center" adjustsFontSizeToFit numberOfLines={1} testID="convert-result-buy">
-            {formatMoney(result.buyAmount, result.buyCurrency)}
-          </AppText>
-          <AppText tone="muted" align="center">
-            {isForward
-              ? `You will buy this for ${formatMoney(result.sellAmount, result.sellCurrency)} on ${formatDate(result.settlementDate)}.`
-              : `Bought with ${formatMoney(result.sellAmount, result.sellCurrency)}.`}
-          </AppText>
-        </Card>
-        {mismatch ? (
-          <InlineMessage tone="danger">
-            {`These amounts are different from the rate you confirmed. The figures shown here are what was booked. ${disclosures.conversionDiffers}`}
-          </InlineMessage>
-        ) : null}
-        <Card padded={false}>
-          <DetailRow label="Rate" value={`1 ${result.rateBase} = ${formatRate(result.rate)} ${result.rateQuote}`} />
-          <Divider />
-          <DetailRow label="Reference" value={result.reference} />
-          {!isForward && balanceAfter ? (
-            <>
-              <Divider />
-              <DetailRow label={`${result.buyCurrency} balance now`} value={formatMoney(balanceAfter.amount, balanceAfter.currency)} />
-            </>
-          ) : null}
-        </Card>
-        {isForward ? (
-          <AppText variant="caption" tone="muted">
-            {disclosures.forwardTerms}
-          </AppText>
-        ) : null}
-      </Screen>
+        {mismatch ? <ResultWarning>{`These amounts are different from the rate you confirmed. The figures shown here are what was booked. ${disclosures.conversionDiffers}`}</ResultWarning> : null}
+        <ResultCard>
+          {!isForward && bought ? <ResultBalanceRow first label={`${result.buyCurrency} balance`} amount={bought.amount} currency={bought.currency} testID="convert-balance-bought" /> : null}
+          {!isForward && sold ? <ResultBalanceRow first={!bought} label={`${result.sellCurrency} balance`} amount={sold.amount} currency={sold.currency} testID="convert-balance-sold" /> : null}
+          <ResultRow first={isForward || (!bought && !sold)} label="Reference" value={result.reference} />
+        </ResultCard>
+        {isForward ? <ResultNote>{disclosures.forwardTerms}</ResultNote> : null}
+      </ResultScreen>
     );
   }
 
