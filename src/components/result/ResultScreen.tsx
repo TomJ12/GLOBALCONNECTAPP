@@ -1,6 +1,6 @@
 import { X } from 'lucide-react-native';
 import { useEffect, type ReactNode } from 'react';
-import { Pressable, StyleSheet, View, type StyleProp, type ViewStyle } from 'react-native';
+import { Pressable, StatusBar, StyleSheet, View, type StyleProp, type ViewStyle } from 'react-native';
 import Animated, { Easing, useAnimatedStyle, useSharedValue, withDelay, withTiming } from 'react-native-reanimated';
 
 import { AnimatedBalance } from '@/components/AnimatedBalance';
@@ -128,6 +128,8 @@ export function ResultScreen({ kind, title, titleTestID, amount, amountTestID, c
       }
       footer={footer}
     >
+      {/* Light clock and battery on the navy ground, for as long as this screen is up. */}
+      <StatusBar barStyle="light-content" />
       <View style={styles.hero}>
         <ResultBadge kind={kind} />
         <Rise style={styles.heroText}>

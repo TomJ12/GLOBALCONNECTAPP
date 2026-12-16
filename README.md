@@ -376,6 +376,39 @@ Rules the code follows:
 - Queries retry once for retryable errors. **Mutations never retry and are never queued
   offline.**
 
+### Result screens, motion and haptics
+
+Only the RESULT of an exchange or a payment is navy (`src/components/result/`); the rest of the app is light and
+there is no dark mode. Which picture a payment's result gets is decided in one function,
+`paymentVisual` (`src/lib/paymentVisual.ts`), from the state the backend reported and nothing else:
+
+| Picture | When |
+| --- | --- |
+| tick | the payment is with the payment provider: `sent`, or `processing`. The word "sent" and the route's arrival dot are for `sent` only. |
+| amber clock | waiting for approval ("n of m approvals" when the payment says how many it needs; "Nothing has left your account yet.") |
+| turning ring | its outcome is being checked, or its status could not be confirmed ("Please do not send this payment again.") |
+| plain stop mark | failed, cancelled, rejected, expired, the payee changed, or made otherwise than approved. No celebration. |
+
+A state this version does not know is the ring, never the tick. One thing the API cannot tell the app: a payment
+Global Connect held and has approved is reported as `processing` both while the provider is being asked and once
+it has it, so its tick means "approved and with, or on its way to, the provider"; "sent" is still only said for `sent`.
+
+- **The route panel** on a payment's result is an arc from the country of the account it is paid from (read from
+  that account's own details: the country code its IBAN begins with, or the United Kingdom for a sort code and
+  account number) to the payee's bank country. Country names only. If either is not known, or both are the same
+  country, the panel is not shown at all. Exchanges have no route.
+- **Hold to send** (`HoldToSendButton`) replaces the tap on the payment review screen: held for about a second it
+  does exactly what the button did (the confirmation, then the authenticator code where one is asked for);
+  letting go sooner cancels. With a screen reader or reduce-motion on it is an ordinary "Send payment" button,
+  and an activation that is not a held touch (a keyboard, a switch) is an ordinary press. One send per hold.
+- **Balances roll** to a new value (`AnimatedBalance`) when they change while on screen, with a small chip for the
+  change. The figures on the way are decimal arithmetic (big.js), the last one is `formatMoney` of the true value,
+  and the accessible value is always the true value.
+- **Reduce-motion** is read from the device (`src/lib/motion.ts`) and every animation honours it: the final state is shown
+  at once. Nothing but the hold lasts longer than about a second; there is no sound and no confetti.
+- **Haptics** (`expo-haptics`, `src/lib/haptics.ts`): one light tap when a result appears and when a hold
+  completes. A no-op on the web and wherever it is not available. It only makes the device tap: it reads nothing about the person.
+
 ### Money-moving actions
 
 Send payment, approve, reject, cancel and convert all follow the same rules:
