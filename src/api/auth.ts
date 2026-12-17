@@ -15,6 +15,8 @@ import type {
   ActivationStart,
   CodeMethod,
   LoginChallenge,
+  DeviceChallenge,
+  RegisteredDevice,
   Session,
   SignInResult,
   StepUpAction,
@@ -54,7 +56,35 @@ export interface NotificationsClient {
   setEmailChoices(choices: NotificationEmailChoices): Promise<NotificationEmailChoices>;
 }
 
+/**
+ * Biometric sign-in with a key held in the phone (see src/device). The backend's half: it keeps the PUBLIC half
+ * of each registered phone's key, puts single-use questions to a phone, and accepts its signature in place of
+ * the password and code (to sign in) or of a code (to step up). Offered only where the backend says so
+ * (`capabilities.deviceKeys`) and the phone can do it.
+ */
+export interface DeviceKeysClient {
+  list(): Promise<{ items: RegisteredDevice[]; max: number }>;
+  /**
+   * Registers this phone's key. A permission for exactly this registration must be waiting (`authorizeAction`
+   * for `device.enrol` with this `input`, by authenticator CODE). `prove` signs the text it is given with the
+   * new key: the phone shows that it holds the private half.
+   */
+  enrol(input: { publicKey: string; name: string; platform: 'ios' | 'android' }, prove: (message: string) => Promise<string>): Promise<RegisteredDevice>;
+  /** Removes one of the person's phones. A permission for `device.remove` with `{ deviceId }` must be waiting. */
+  remove(deviceId: string): Promise<void>;
+  /** A question for a phone that wants to sign in. Nobody is signed in yet. */
+  signInChallenge(deviceId: string): Promise<DeviceChallenge>;
+  /** The phone's answer, in place of password and code. The client keeps the session token in memory. */
+  completeSignIn(challengeId: string, signature: string): Promise<SignInResult>;
+  /** A question for one of the person's phones: "this action, with exactly this payload". */
+  stepUpChallenge(action: StepUpAction, payload: unknown, deviceId: string): Promise<DeviceChallenge>;
+  /** The phone's answer, in place of a code: the same one-time permission, kept and attached to the matching request. */
+  authorizeAction(action: StepUpAction, payload: unknown, challengeId: string, signature: string): Promise<void>;
+}
+
 export interface AuthClient {
+  /** Null where the backend has no such thing (the in-app demo, unless a test turns it on). */
+  readonly deviceKeys: DeviceKeysClient | null;
   /** Null where there is nothing to recover (the in-app demo). */
   readonly selfService: SelfServiceClient | null;
   /** Null in the in-app demo: nothing there sends notifications. */

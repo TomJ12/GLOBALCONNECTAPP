@@ -73,6 +73,9 @@ export const ownSessions = z.object({
 export const totpEnrolment: z.ZodType<TotpEnrolment> = z.object({ otpauthUri: z.string().startsWith('otpauth://'), secret: z.string().min(16) });
 export const activationResult: z.ZodType<ActivationResult> = z.object({ recoveryCodes: z.array(z.string().min(8)).min(1) });
 export const stepUpGrant = z.object({ token: z.string().min(20), expiresInSeconds: z.number().positive() });
+export const registeredDevice = z.object({ id: z.string().min(1), name: z.string(), platform: z.enum(['ios', 'android']), addedAt: z.string(), lastUsedAt: z.string().nullable() });
+export const registeredDevices = z.object({ items: z.array(registeredDevice), max: z.number().int().positive() });
+export const deviceChallenge = z.object({ challengeId: z.string().min(1), message: z.string().min(1), expiresInSeconds: z.number().positive() });
 
 // --- Account data -------------------------------------------------------------
 

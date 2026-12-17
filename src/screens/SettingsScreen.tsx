@@ -9,6 +9,7 @@ import { AppText } from '@/components/AppText';
 import { DetailRow } from '@/components/Bits';
 import { Button } from '@/components/Button';
 import { Card } from '@/components/Card';
+import { DeviceSignInCard } from '@/components/DeviceSignInCard';
 import { ChipGroup } from '@/components/Controls';
 import { Header } from '@/components/Header';
 import { Screen } from '@/components/Screen';
@@ -146,6 +147,7 @@ export function SettingsScreen() {
           <Card padded={false}>
             <DetailRow label="Signed in as" value={session.user.email || session.user.displayName} />
           </Card>
+          <DeviceSignInCard />
           {getAuthClient().selfService ? <Button variant="secondary" label="Security: password, recovery codes, sessions" onPress={() => router.push('/security')} testID="open-security" /> : null}
           <Button
             variant="danger"
@@ -156,7 +158,7 @@ export function SettingsScreen() {
             testID="sign-out"
           />
           <AppText variant="caption" tone="muted">
-            Signing out leaves nothing on this device that can sign you back in. You will need your password and a new code from your authenticator app.
+            Signing out leaves nothing in this app that can sign you back in by itself. You will need your password and a new code from your authenticator app or, on a phone you have turned it on for, that phone&apos;s own check.
           </AppText>
         </>
       ) : (

@@ -1,4 +1,5 @@
 import { getAuthClient } from '@/api';
+import { deviceStepUpFor, stepUpWithDevice } from '@/device/deviceSignIn';
 import type { StepUpAction } from '@/api/types';
 import { requestConfirmation } from '@/state/confirm';
 import { useSession } from '@/state/session';
@@ -30,7 +31,8 @@ export interface ActionConfirmation {
  *
  * 1. The review step: what is about to happen, with an explicit confirm button.
  * 2. The second factor: for actions listed in the session's `stepUpActions`,
- *    a 6-digit authenticator code. The backend swaps it for a one-time
+ *    a 6-digit authenticator code (or, on a phone registered for it, that
+ *    phone's biometric check: see device/deviceSignIn.ts). The backend swaps it for a one-time
  *    permission tied to this person, this session and this exact payload, and
  *    the API client attaches that permission to the matching request.
  *
@@ -41,8 +43,11 @@ export async function confirmAction(confirmation: ActionConfirmation): Promise<b
   if (!(await requestConfirmation(dialog))) return false;
   const session = useSession.getState().session;
   if (!stepUp || !session || !session.stepUpActions.includes(stepUp.action)) return true;
+  // On a phone registered for it, the phone's own check is offered first; the code is always there instead.
+  const device = await deviceStepUpFor(stepUp.action).catch(() => null);
   return requestStepUpCode({
     summary: confirmation.message,
     authorize: (code) => getAuthClient().authorizeAction(stepUp.action, stepUp.payload, code),
+    ...(device ? { device: { name: device.name, run: () => stepUpWithDevice(stepUp.action, stepUp.payload, device.enrolment, device.name, confirmation.title) } } : {}),
   });
 }

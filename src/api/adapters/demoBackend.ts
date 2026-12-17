@@ -11,11 +11,15 @@
  * rules (password hashing, authenticator codes, lockout, step-up tokens) live
  * in server/.
  */
-import type { AuthClient } from '../auth';
+import { fakeSignature } from '@/device/fakeDeviceKeyStore';
+import { enrolmentMessage, payloadHash } from '@/device/messages';
+
+import type { AuthClient, DeviceKeysClient } from '../auth';
+import { canonicalJson } from '../canonical';
 import { ProviderError } from '../errors';
 import type { MockControls } from '../mockControls';
 import type { ProviderClient } from '../provider';
-import type { ActivationResult, ActivationStart, CodeMethod, LoginChallenge, Session, SessionUser, SignInResult, TotpEnrolment } from '../types';
+import type { ActivationResult, ActivationStart, CodeMethod, DeviceChallenge, LoginChallenge, Session, SessionUser, SignInResult, StepUpAction, TotpEnrolment } from '../types';
 import { CurrencycloudClient } from './currencycloud/client';
 import { MockCurrencycloudServer } from './currencycloud/mockServer';
 
@@ -37,6 +41,8 @@ export interface DemoBackendOptions {
   clientNow?: () => number;
   requestTimeoutMs?: number;
   random?: () => number;
+  /** Biometric sign-in, with the STAND-IN key store's signatures (tests and demonstrations only). Off by default: see below. */
+  deviceKeys?: boolean;
 }
 
 export interface DemoBackend {
@@ -64,12 +70,13 @@ export function createDemoBackend(options: DemoBackendOptions): DemoBackend {
   let user: SessionUser | null = null;
   let activating = false;
 
+  const withDeviceKeys = options.deviceKeys === true;
   const sessionFor = (who: SessionUser): Session => ({
     user: who,
     company: DEMO_COMPANY,
     role: 'admin',
-    capabilities: { forwardContracts: true, paymentApprovals: true },
-    stepUpActions: ['payment.create', 'payment.approve', 'payment.reject', 'beneficiary.create'],
+    capabilities: { forwardContracts: true, paymentApprovals: true, deviceKeys: withDeviceKeys },
+    stepUpActions: ['payment.create', 'payment.approve', 'payment.reject', 'beneficiary.create', ...(withDeviceKeys ? (['device.enrol', 'device.remove'] as const) : [])],
   });
 
   const openSession = async (email: string): Promise<Session> => {
@@ -78,7 +85,94 @@ export function createDemoBackend(options: DemoBackendOptions): DemoBackend {
     return sessionFor(user);
   };
 
+  /**
+   * BIOMETRIC SIGN-IN, IN THE DEMO. Off unless a test (or a demonstration) turns it on with `deviceKeys: true`,
+   * because the demo cannot check a real phone's signature: it accepts the stand-in key store's
+   * (device/fakeDeviceKeyStore.ts). It mirrors what the server does: phones are registered with a code and the
+   * phone's proof, up to a limit; a question is random, works once and for a minute, and is for one phone and one
+   * purpose (and, for a step-up, one action and payload); a wrong answer, a used or expired question and a
+   * removed phone all get the same refusal. It has no lockout and no audit log: those are the server's.
+   */
+  const DEVICE_LIMIT = 3;
+  const DEVICE_QUESTION_MS = 60_000;
+  const phones: { id: string; owner: string; publicKey: string; name: string; platform: 'ios' | 'android'; addedAt: string; lastUsedAt: string | null }[] = [];
+  const questions = new Map<string, { deviceId: string; purpose: 'sign_in' | 'step_up'; message: string; expiresAt: number; action?: StepUpAction; payload?: string; owner?: string }>();
+  /** Fresh checks by CODE that are waiting to be spent on registering or removing a phone, by action and exact payload. */
+  const deviceGrants = new Map<string, string>();
+  let made = 0;
+  const invalid = () => new ProviderError('validation', { reason: 'device_invalid' });
+  const ask = (deviceId: string, purpose: 'sign_in' | 'step_up', keep: boolean, more: { action?: StepUpAction; payload?: string; owner?: string } = {}): DeviceChallenge => {
+    made += 1;
+    const challengeId = `demo-question-${made}-${Date.now().toString(36)}`;
+    const message = ['Global Connect device check v1', `purpose: ${purpose}`, `challenge: ${challengeId}`, `device: ${deviceId}`, `session: ${purpose === 'step_up' ? 'demo' : '-'}`, `company: ${purpose === 'step_up' ? DEMO_COMPANY.id : '-'}`, `action: ${more.action ?? '-'}`, `payload: ${more.payload ?? '-'}`].join('\n');
+    if (keep) questions.set(challengeId, { deviceId, purpose, message, expiresAt: Date.now() + DEVICE_QUESTION_MS, ...more });
+    return { challengeId, message, expiresInSeconds: DEVICE_QUESTION_MS / 1000 };
+  };
+  /** A question is taken (used up) the moment an answer arrives; then everything about it is checked. */
+  const answered = (challengeId: string, signature: string, purpose: 'sign_in' | 'step_up') => {
+    const question = questions.get(challengeId);
+    questions.delete(challengeId);
+    const phone = question ? phones.find((item) => item.id === question.deviceId) : undefined;
+    if (!question || !phone || question.purpose !== purpose || question.expiresAt <= Date.now() || signature !== fakeSignature(phone.publicKey, question.message)) throw invalid();
+    return { question, phone };
+  };
+  const deviceKeys: DeviceKeysClient = {
+    async list() {
+      if (!user) throw new ProviderError('unauthorized');
+      return { items: phones.filter((item) => item.owner === user?.email).map(({ id, name, platform, addedAt, lastUsedAt }) => ({ id, name, platform, addedAt, lastUsedAt })), max: DEVICE_LIMIT };
+    },
+    async enrol(input, prove) {
+      if (!user) throw new ProviderError('unauthorized');
+      const key = `device.enrol:${canonicalJson(input)}`;
+      const grant = deviceGrants.get(key);
+      if (!grant) throw new ProviderError('forbidden', { reason: 'step_up_required' });
+      deviceGrants.delete(key);
+      const proof = await prove(enrolmentMessage(input, grant));
+      if (proof !== fakeSignature(input.publicKey, enrolmentMessage(input, grant))) throw new ProviderError('validation', { fields: ['proof'] });
+      if (phones.some((item) => item.publicKey === input.publicKey)) throw new ProviderError('validation', { fields: ['publicKey'] });
+      if (phones.filter((item) => item.owner === user?.email).length >= DEVICE_LIMIT) throw new ProviderError('validation', { reason: 'too_many_devices' });
+      made += 1;
+      const phone = { id: `dev_demo${String(made).padStart(4, '0')}phone`, owner: user.email, publicKey: input.publicKey, name: input.name.trim(), platform: input.platform, addedAt: new Date().toISOString(), lastUsedAt: null };
+      phones.push(phone);
+      return { id: phone.id, name: phone.name, platform: phone.platform, addedAt: phone.addedAt, lastUsedAt: null };
+    },
+    async remove(deviceId) {
+      if (!user) throw new ProviderError('unauthorized');
+      const key = `device.remove:${canonicalJson({ deviceId })}`;
+      if (!deviceGrants.has(key)) throw new ProviderError('forbidden', { reason: 'step_up_required' });
+      deviceGrants.delete(key);
+      const index = phones.findIndex((item) => item.id === deviceId && item.owner === user?.email);
+      if (index < 0) throw new ProviderError('not_found');
+      phones.splice(index, 1);
+      for (const [id, question] of questions) if (question.deviceId === deviceId) questions.delete(id);
+    },
+    // (A phone that is not registered is asked a question like any other, which nothing can answer.)
+    async signInChallenge(deviceId) {
+      return ask(deviceId, 'sign_in', phones.some((item) => item.id === deviceId));
+    },
+    async completeSignIn(challengeId, signature) {
+      const { phone } = answered(challengeId, signature, 'sign_in');
+      phone.lastUsedAt = new Date().toISOString();
+      const session = await openSession(phone.owner);
+      return { user: session.user, companies: [DEMO_COMPANY], session };
+    },
+    async stepUpChallenge(action, payload, deviceId) {
+      if (!user) throw new ProviderError('unauthorized');
+      // Registering a phone takes the authenticator code: no phone can vouch for another.
+      if (action === 'device.enrol' || !phones.some((item) => item.id === deviceId && item.owner === user?.email)) throw invalid();
+      return ask(deviceId, 'step_up', true, { action, payload: payloadHash(payload), owner: user.email });
+    },
+    async authorizeAction(action, payload, challengeId, signature) {
+      if (!user) throw new ProviderError('unauthorized');
+      const { question, phone } = answered(challengeId, signature, 'step_up');
+      if (question.owner !== user.email || question.action !== action || question.payload !== payloadHash(payload)) throw invalid();
+      phone.lastUsedAt = new Date().toISOString();
+      if (action === 'device.remove') deviceGrants.set(`${action}:${canonicalJson(payload)}`, 'by-phone');
+    },
+  };
+
   const auth: AuthClient = {
+    deviceKeys: withDeviceKeys ? deviceKeys : null,
     sampleCode: DEMO_CODE,
     selfService: null,
     notifications: null,
@@ -138,8 +232,13 @@ export function createDemoBackend(options: DemoBackendOptions): DemoBackend {
       return { recoveryCodes: ['SAMPLE-RECOVERY', 'SAMPLE-CODE-0002', 'SAMPLE-CODE-0003', 'SAMPLE-CODE-0004'] };
     },
 
-    async authorizeAction(_action, _payload, code: string): Promise<void> {
+    async authorizeAction(action, payload, code: string): Promise<void> {
       if (code.trim() !== DEMO_CODE) throw new ProviderError('validation', { reason: 'invalid_code' });
+      // A fresh check for registering or removing a phone is kept, to be spent on exactly that.
+      if (withDeviceKeys && (action === 'device.enrol' || action === 'device.remove')) {
+        made += 1;
+        deviceGrants.set(`${action}:${canonicalJson(payload)}`, `demo-permission-${made}`);
+      }
     },
   };
 

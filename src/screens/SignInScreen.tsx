@@ -1,10 +1,10 @@
 import { useRouter } from 'expo-router';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { StyleSheet, View } from 'react-native';
 
 import { getAuthClient } from '@/api';
 import { toProviderError } from '@/api/errors';
-import type { CodeMethod, CompanyOption } from '@/api/types';
+import type { CodeMethod, CompanyOption, SignInResult } from '@/api/types';
 import { AppText } from '@/components/AppText';
 import { BrandLockup } from '@/components/BrandLockup';
 import { Button } from '@/components/Button';
@@ -14,6 +14,7 @@ import { TextField } from '@/components/TextField';
 import { APP_NAME } from '@/config/app';
 import { brand } from '@/config/brand';
 import { disclosures } from '@/config/disclosures';
+import { deviceSignInStatus, signInWithDevice, type DeviceSignInStatus } from '@/device/deviceSignIn';
 import { useCompleteSignIn, useSelectCompany, useSignIn } from '@/hooks/queries';
 import { useSingleFlight } from '@/hooks/useSingleFlight';
 import { isValidEmail } from '@/lib/validation';
@@ -37,8 +38,12 @@ type Stage = { name: 'credentials' } | { name: 'code'; challengeId: string; meth
 
 /**
  * Sign-in: email and password, then a code from the authenticator app (or a
- * one-time recovery code), then a company if the person has several. Nothing
- * is kept on the device between sessions.
+ * one-time recovery code), then a company if the person has several. On a
+ * phone its owner has registered for it, the phone's biometric check is offered
+ * first, in place of the password and code; "Use password and code instead" is
+ * always there. Nothing that signs anybody in is kept by the app between
+ * sessions (a registered phone's key is in the phone's secure hardware, and the
+ * app keeps only which phone this is).
  */
 export function SignInScreen() {
   const router = useRouter();
@@ -55,6 +60,43 @@ export function SignInScreen() {
   const [code, setCode] = useState('');
   const [fieldErrors, setFieldErrors] = useState<{ email?: string; password?: string; code?: string }>({});
   const [error, setError] = useState<string | null>(null);
+
+  /** On a phone registered for biometric sign-in: offered first. Null until the phone has been asked. */
+  const [device, setDevice] = useState<DeviceSignInStatus | null>(null);
+  const [usePassword, setUsePassword] = useState(false);
+  useEffect(() => {
+    let live = true;
+    void deviceSignInStatus().then((status) => {
+      if (live) setDevice(status);
+    });
+    return () => {
+      live = false;
+    };
+  }, []);
+  const deviceFirst = stage.name === 'credentials' && !usePassword && device?.offered === true && device.enrolment !== null;
+
+  /** Signed in (by code or by phone): into the session, or on to the choice of company. */
+  const finish = (result: SignInResult) => {
+    if (result.session) startSession(result.session);
+    else if (result.companies.length === 0) {
+      setError('Your sign-in is not linked to a company yet. Contact Global Connect.');
+      void getAuthClient().signOut();
+      setStage({ name: 'credentials' });
+    } else setStage({ name: 'company', companies: result.companies });
+  };
+
+  const submitDevice = useSingleFlight(async () => {
+    setError(null);
+    const outcome = await signInWithDevice();
+    if (outcome.ok === true && outcome.result) {
+      finish(outcome.result);
+      return;
+    }
+    // Cancelled, not recognised, refused: NOT signed in. The password and the code, as always.
+    setUsePassword(true);
+    setError(`${outcome.ok === false ? outcome.message : 'That did not work.'} Sign in with your password and a code from your authenticator app.`);
+    setDevice(await deviceSignInStatus());
+  });
 
   const startAgain = () => {
     setStage({ name: 'credentials' });
@@ -95,13 +137,7 @@ export function SignInScreen() {
     }
     setFieldErrors({});
     try {
-      const result = await completeSignIn.mutateAsync({ challengeId: stage.challengeId, code: value.replace(/\s/g, ''), method: stage.method });
-      if (result.session) startSession(result.session);
-      else if (result.companies.length === 0) {
-        setError('Your sign-in is not linked to a company yet. Contact Global Connect.');
-        void getAuthClient().signOut();
-        setStage({ name: 'credentials' });
-      } else setStage({ name: 'company', companies: result.companies });
+      finish(await completeSignIn.mutateAsync({ challengeId: stage.challengeId, code: value.replace(/\s/g, ''), method: stage.method }));
     } catch (caught) {
       const providerError = toProviderError(caught);
       setCode('');
@@ -136,7 +172,14 @@ export function SignInScreen() {
       {signedOutReason && stage.name === 'credentials' ? <InlineMessage tone="warning">{SIGNED_OUT_MESSAGES[signedOutReason]}</InlineMessage> : null}
       {error ? <InlineMessage tone="danger">{error}</InlineMessage> : null}
 
-      {stage.name === 'credentials' ? (
+      {deviceFirst && device ? (
+        <View style={styles.block}>
+          <Button label={`Sign in with ${device.name}`} onPress={submitDevice.run} loading={submitDevice.busy} testID="sign-in-device" />
+          <Button label="Use password and code instead" variant="onDark" onPress={() => setUsePassword(true)} disabled={submitDevice.busy} testID="sign-in-use-password" />
+        </View>
+      ) : null}
+
+      {stage.name === 'credentials' && !deviceFirst ? (
         <View style={styles.block}>
           <TextField
             tone="navy"
@@ -178,6 +221,7 @@ export function SignInScreen() {
             testID="sign-in-password"
           />
           <Button label="Continue" onPress={submitCredentials.run} loading={submitCredentials.busy} testID="sign-in-continue" />
+          {device?.offered && device.enrolment ? <Button label={`Sign in with ${device.name}`} variant="onDark" onPress={submitDevice.run} loading={submitDevice.busy} testID="sign-in-device-again" /> : null}
           {sampleCode ? (
             <View style={styles.devCard}>
               <AppText variant="label" tone="onDark">

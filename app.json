@@ -29,6 +29,12 @@
           "image": "./assets/images/splash-icon.png",
           "imageWidth": 76
         }
+      ],
+      [
+        "expo-local-authentication",
+        {
+          "faceIDPermission": "Allow Global Connect to use Face ID so you can sign in and confirm payments on this phone."
+        }
       ]
     ]
   }

@@ -9,7 +9,9 @@ import type { z } from 'zod';
 
 import type { AlertsStore, RateAlert } from '@/alerts/AlertsStore';
 
-import type { AuthClient, NotificationsClient, SelfServiceClient } from '../auth';
+import { enrolmentMessage } from '@/device/messages';
+
+import type { AuthClient, DeviceKeysClient, NotificationsClient, SelfServiceClient } from '../auth';
 import { canonicalJson } from '../canonical';
 import { isProviderErrorReason, ProviderError, type ProviderErrorKind } from '../errors';
 import type { ProviderClient } from '../provider';
@@ -190,6 +192,36 @@ export class GlobalConnectApi implements ProviderClient, AuthClient {
   }
 
   // --- Activation -------------------------------------------------------------
+
+  // --- Biometric sign-in with a key held in the phone (see src/device) --------------------------
+
+  readonly deviceKeys: DeviceKeysClient = {
+    list: () => this.call(schemas.registeredDevices, 'GET', '/account/devices'),
+    enrol: async (input, prove) => {
+      // The permission for exactly this registration is used once, here; the phone's proof is bound to it.
+      const key = this.grantKey('device.enrol', input);
+      const grant = this.grants.get(key);
+      if (!grant) throw new ProviderError('forbidden', { reason: 'step_up_required' });
+      this.grants.delete(key);
+      const proof = await prove(enrolmentMessage(input, grant));
+      return this.call(schemas.registeredDevice, 'POST', '/account/devices', { body: { ...input, proof }, headers: { 'X-Step-Up-Token': grant } });
+    },
+    remove: async (deviceId) => {
+      await this.call(schemas.ok, 'POST', `/account/devices/${encodeURIComponent(deviceId)}/remove`, { headers: this.stepUpHeader('device.remove', { deviceId }) });
+    },
+    signInChallenge: (deviceId) => this.call(schemas.deviceChallenge, 'POST', '/auth/device/challenge', { body: { deviceId }, anonymous: true }),
+    completeSignIn: async (challengeId, signature) => {
+      const { token, ...result } = await this.call(schemas.signInResponse, 'POST', '/auth/device/verify', { body: { challengeId, signature }, anonymous: true });
+      this.token = token;
+      this.grants.clear();
+      return result;
+    },
+    stepUpChallenge: (action, payload, deviceId) => this.call(schemas.deviceChallenge, 'POST', '/step-up/device/challenge', { body: { action, payload, deviceId } }),
+    authorizeAction: async (action, payload, challengeId, signature) => {
+      const grant = await this.call(schemas.stepUpGrant, 'POST', '/step-up/device', { body: { challengeId, signature } });
+      this.grants.set(this.grantKey(action, payload), grant.token);
+    },
+  };
 
   // --- Notifications and rate alerts (kept by the server) ---------------------------------------
 

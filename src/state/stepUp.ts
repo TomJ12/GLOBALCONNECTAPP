@@ -5,6 +5,12 @@ export interface StepUpRequest {
   summary: string;
   /** Exchange the code for permission. Rejects with a ProviderError if the code is not accepted. */
   authorize: (code: string) => Promise<void>;
+  /**
+   * Set on a phone registered for biometric sign-in: the phone's own check (Face ID, a fingerprint) can stand in
+   * for the code. `run` resolves `ok: true` ONLY when the backend has given the permission; anything else, and
+   * the code is asked for. `name`: what the phone calls it.
+   */
+  device?: { name: string; run: () => Promise<{ ok: true } | { ok: false; message: string }> };
 }
 
 interface StepUpState {

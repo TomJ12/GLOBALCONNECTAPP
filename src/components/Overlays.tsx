@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Modal, StyleSheet, View } from 'react-native';
 
 import { getAuthClient } from '@/api';
@@ -64,6 +64,38 @@ function StepUpDialog() {
   const settle = useStepUpStore((state) => state.settle);
   const [code, setCode] = useState('');
   const [error, setError] = useState<string | null>(null);
+  /**
+   * On a phone registered for it, the phone's own check comes first; "Use a code instead" is always there. If
+   * the check is cancelled, fails or is refused, this becomes the code dialog, with why. It never becomes a yes.
+   */
+  const device = current?.device ?? null;
+  const [mode, setMode] = useState<'device' | 'code'>(device ? 'device' : 'code');
+  const [note, setNote] = useState<string | null>(null);
+  const [choseCode, setChoseCode] = useState(false);
+  const byDevice = useSingleFlight(async () => {
+    if (!current?.device) return;
+    let outcome: Awaited<ReturnType<NonNullable<typeof device>['run']>>;
+    try {
+      outcome = await current.device.run();
+    } catch {
+      outcome = { ok: false, message: `${current.device.name} did not confirm it was you.` };
+    }
+    if (outcome.ok === true) settle(true);
+    else {
+      // (If the person had already chosen the code, the dialog they are typing into is left alone.)
+      setNote(`${outcome.message} Enter a code from your authenticator app instead.`);
+      setMode('code');
+    }
+  });
+  const startedFor = useRef<number | null>(null);
+  const { run: startDevice } = byDevice;
+  useEffect(() => {
+    // Asked once, as the dialog opens.
+    if (current && current.device && startedFor.current !== current.id) {
+      startedFor.current = current.id;
+      startDevice();
+    }
+  }, [current, startDevice]);
 
   const submit = useSingleFlight(async () => {
     if (!current) return;
@@ -91,12 +123,37 @@ function StepUpDialog() {
 
   const sampleCode = current ? getAuthClient().sampleCode : null;
   if (!current) return null;
+  if (device && mode === 'device') {
+    return (
+      <View style={styles.dialog} accessibilityViewIsModal>
+        <AppText variant="title" accessibilityRole="header">
+          {`Confirm with ${device.name}`}
+        </AppText>
+        <AppText tone="muted">{current.summary}</AppText>
+        <View style={styles.actions}>
+          <Button label={`Confirm with ${device.name}`} onPress={byDevice.run} loading={byDevice.busy} testID="step-up-device" />
+          {/* Never disabled: the code, and the way out, are there even while the phone is being asked. */}
+          <Button label="Use a code instead" variant="ghost" onPress={() => {
+              setChoseCode(true);
+              setMode('code');
+            }}
+            testID="step-up-use-code" />
+          <Button label="Cancel" variant="ghost" onPress={() => settle(false)} testID="step-up-cancel" />
+        </View>
+      </View>
+    );
+  }
   return (
     <View style={styles.dialog} accessibilityViewIsModal>
       <AppText variant="title" accessibilityRole="header">
         Enter your authenticator code
       </AppText>
       <AppText tone="muted">{current.summary}</AppText>
+      {note && !choseCode ? (
+        <AppText accessibilityLiveRegion="polite" testID="step-up-note">
+          {note}
+        </AppText>
+      ) : null}
       <TextField
         label="6-digit code"
         value={code}

@@ -48,7 +48,9 @@ describe('session', () => {
     // The only way back in is the password and a new code: nothing resumes or unlocks a session.
     const methods = Object.keys(getAuthClient()).concat(Object.getOwnPropertyNames(Object.getPrototypeOf(getProviderClient())));
     expect(methods).toContain('completeSignIn');
-    expect(methods.filter((name) => /resume|unlock|device|magic/i.test(name))).toEqual([]);
+    expect(methods.filter((name) => /resume|unlock|device|magic/i.test(name))).toEqual(['deviceKeys']);
+    // (A phone its owner has registered can sign in with its own check; that is off here, and the app keeps no key.)
+    expect(getAuthClient().deviceKeys).toBeNull();
     await expect(getProviderClient().listBalances()).rejects.toMatchObject({ kind: 'unauthorized' });
   });
 

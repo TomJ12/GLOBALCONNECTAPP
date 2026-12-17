@@ -83,6 +83,24 @@ export interface TotpEnrolment {
   secret: string;
 }
 
+/** A phone registered for biometric sign-in, as its owner's settings show it. Never its key. */
+export interface RegisteredDevice {
+  id: string;
+  /** The name its owner gave it. */
+  name: string;
+  platform: 'ios' | 'android';
+  addedAt: string;
+  lastUsedAt: string | null;
+}
+
+/** A question the backend puts to a registered phone: answered once, soon, with the phone's signature over `message`. */
+export interface DeviceChallenge {
+  challengeId: string;
+  /** The exact text to sign. It names what the answer is for (see device/messages.ts). */
+  message: string;
+  expiresInSeconds: number;
+}
+
 /** One of your own signed-in sessions, as your security settings show it: a device family and rough times, nothing that identifies a network. */
 export interface OwnSession {
   /** A reference for ending it. Not the session itself. */

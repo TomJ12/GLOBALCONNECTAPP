@@ -4,15 +4,18 @@ import type { ReactElement } from 'react';
 
 import { setProviderBackendForTests } from '@/api';
 import type { CurrencycloudClient } from '@/api/adapters/currencycloud/client';
-import { createDemoBackend, type DemoBackend } from '@/api/adapters/demoBackend';
+import { createDemoBackend, DEMO_CODE, type DemoBackend } from '@/api/adapters/demoBackend';
 import type { MockControls } from '@/api/mockControls';
 import type { ProviderClient } from '@/api/provider';
-import type { Session } from '@/api/types';
+import type { RegisteredDevice, Session } from '@/api/types';
 import { ConfirmDialogHost, StepUpDialogHost, ToastHost } from '@/components/Overlays';
 import { outcomeCheckTiming } from '@/config/app';
+import { setDeviceKeyStore } from '@/device/DeviceKeyStore';
+import { turnOnDeviceSignIn } from '@/device/deviceSignIn';
 import { createQueryClient } from '@/lib/queryClient';
 import { useDevSettings } from '@/state/devSettings';
 import { useSession } from '@/state/session';
+import { useStepUpStore } from '@/state/stepUp';
 
 export const FAST_CONTROLS: MockControls = {
   latencyMs: 0,
@@ -41,11 +44,12 @@ export function setControls(patch: Partial<MockControls>): void {
 let installed: DemoBackend | null = null;
 
 /** A fresh in-app demo backend, driven by the dev-settings store, installed as the app's backend. */
-export function installMockBackend(controls: Partial<MockControls> = {}): DemoBackend {
+export function installMockBackend(controls: Partial<MockControls> = {}, options: { deviceKeys?: boolean } = {}): DemoBackend {
   useDevSettings.setState({ controls: { ...FAST_CONTROLS, ...controls } });
   const mock = createDemoBackend({
     getControls: () => useDevSettings.getState().controls,
     planName: 'Business Standard',
+    deviceKeys: options.deviceKeys === true,
   });
   setProviderBackendForTests({ client: mock.client, auth: mock.auth, resetSampleData: mock.reset });
   installed = mock;
@@ -70,6 +74,22 @@ export async function startTestSession(email = 'finance@example.com', options: {
   return session;
 }
 
+/**
+ * Turns biometric sign-in on for "this phone" with the stand-in key store, as the settings card does: the
+ * authenticator code is typed (here: given straight to the waiting request), then the new key signs.
+ */
+export async function enrolTestPhone(name = 'Test phone'): Promise<RegisteredDevice> {
+  const pending = turnOnDeviceSignIn(name, { code: 'Turn it on', biometric: 'Turn it on' });
+  for (let tries = 0; tries < 200 && useStepUpStore.getState().current === null; tries += 1) await sleep(1);
+  const request = useStepUpStore.getState().current;
+  if (!request) throw new Error('The code was never asked for');
+  await request.authorize(DEMO_CODE);
+  useStepUpStore.getState().settle(true);
+  const device = await pending;
+  if (!device) throw new Error('The phone was not registered');
+  return device;
+}
+
 const createdClients: QueryClient[] = [];
 
 // Cached queries hold timers; clear them so Jest can exit.
@@ -77,6 +97,8 @@ afterEach(() => {
   for (const client of createdClients.splice(0)) client.clear();
   Object.assign(outcomeCheckTiming, REAL_TIMING);
   jest.restoreAllMocks();
+  // Each test starts on a phone with no stand-in key store: the phone's own (which does not exist under Node).
+  setDeviceKeyStore(null);
 });
 
 export async function renderScreen(ui: ReactElement): Promise<{ queryClient: QueryClient }> {
