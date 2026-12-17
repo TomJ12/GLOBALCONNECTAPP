@@ -332,7 +332,8 @@ test('security settings: change password needs the current password AND a code; 
   const list = (await h.call('GET', '/v1/account/sessions', { token: laptop })).json.items as { id: string; current: boolean; device: string; signedInAt: string; lastActiveAt: string }[];
   assert.deepEqual(list.map((item) => [item.device, item.current]).sort(), [['Chrome on Windows', true], ['Global Connect app on Android', false]]);
   for (const item of list) {
-    assert.deepEqual(Object.keys(item).sort(), ['current', 'device', 'id', 'lastActiveAt', 'signedInAt']);
+    assert.deepEqual(Object.keys(item).sort(), ['current', 'device', 'id', 'lastActiveAt', 'phone', 'signedInAt']);
+    assert.equal(item.phone, null, 'opened with password and code, not by a registered phone');
     assert.equal(Date.parse(item.signedInAt) % (15 * 60_000), 0);
     assert.equal(Date.parse(item.lastActiveAt) % (15 * 60_000), 0);
   }
@@ -689,15 +690,17 @@ test('review 11: a reset link is HELD while one request completes it, not delete
   assert.ok(key);
   const linkRow = async () => (await h.stores.auth.passwordResets.list()).find((row) => row.userId === 'usr_amira' && !row.asked && !row.live) ?? null;
   // 1. The request DIES after the second factor was accepted and before the password was written.
-  const updateUser = h.stores.directory.updateUser.bind(h.stores.directory);
-  // (The first write of the person spends the recovery code; the second would write the password.)
+  // (The recovery code is spent by a write of the person; the password is then written in the one transaction
+  // that also removes the person's registered phones and ends their sessions: that is the write that dies.)
+  const removeAll = h.stores.devices.removeAll.bind(h.stores.devices);
   let writes = 0;
-  h.stores.directory.updateUser = (async (...args: Parameters<typeof updateUser>) => {
-    if ((writes += 1) === 2) throw new Error('the process stopped here');
-    return updateUser(...args);
-  }) as typeof updateUser;
+  h.stores.devices.removeAll = (async (...args: Parameters<typeof removeAll>) => {
+    if ((writes += 1) === 1) throw new Error('the process stopped here');
+    return removeAll(...args);
+  }) as typeof removeAll;
   assert.equal((await complete(link, amira.recoveryCodes[0] as string, NEW_PASSWORD, 'recovery')).status, 500);
-  h.stores.directory.updateUser = updateUser;
+  h.stores.devices.removeAll = removeAll;
+  assert.equal(writes, 1);
   // The link is still there (it used to be gone: deleted before the second factor was even looked at).
   assert.ok(((await linkRow())?.inUseUntil ?? 0) > h.clock.now, 'held, not deleted');
   // Sent again at once (a double click, a retry): "in a moment", and NOTHING is spent: not the link, not a recovery code.
