@@ -329,7 +329,7 @@ test('security settings: change password needs the current password AND a code; 
   assert.ok(!JSON.stringify(await h.stores.audit.query({ limit: 10_000 })).includes(codes[0] as string));
 
   // Sessions: what kind of device and roughly when. No address, no token, no exact time, and the reference is not the session's id.
-  const list = (await h.call('GET', '/v1/account/sessions', { token: laptop })).json.items as { id: string; current: boolean; device: string; signedInAt: string; lastActiveAt: string }[];
+  const list = (await h.call('GET', '/v1/account/sessions', { token: laptop })).json.items as { id: string; current: boolean; device: string; phone: string | null; signedInAt: string; lastActiveAt: string }[];
   assert.deepEqual(list.map((item) => [item.device, item.current]).sort(), [['Chrome on Windows', true], ['Global Connect app on Android', false]]);
   for (const item of list) {
     assert.deepEqual(Object.keys(item).sort(), ['current', 'device', 'id', 'lastActiveAt', 'phone', 'signedInAt']);
