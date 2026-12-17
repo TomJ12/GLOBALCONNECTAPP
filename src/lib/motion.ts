@@ -70,7 +70,7 @@ export const motion = {
   landDelay: 950,
   land: 300,
   ringTurn: 1800,
-  holdFill: 1100,
+  holdFill: 1000,
   holdDrain: 180,
   countUp: 900,
   chipShown: 4000,
