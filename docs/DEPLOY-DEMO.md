@@ -285,6 +285,15 @@ other client admins, and the person concerned, are told.
 To require a second member of staff for sensitive actions instead:
 `fly secrets set OPS_APPROVALS=two-person`. The README section "Ops modes" says what
 each mode does and does not protect against.
+
+**Biometric sign-in (off).** `fly secrets set DEVICE_KEYS=on` lets a client turn on
+signing in with their phone's own check (Face ID, a fingerprint) on a phone, beside the
+authenticator code. Leave it off for the web demo: the web app and Expo Go cannot do it,
+and it has not been run on a real phone yet. To try it, set it on, then build the app
+for a phone with this server's address (`EXPO_PUBLIC_API_URL=https://<your-app>.fly.dev
+npx expo run:ios --device`, or `run:android`); the README section "Biometric sign-in on
+a registered phone" says what it does. `fly secrets unset DEVICE_KEYS` turns it off
+again; phones already registered are kept but cannot be used while it is off.
 Only use addresses you own: this is a demo with sample accounts, and the footer of every
 email is still a placeholder.
 

@@ -257,7 +257,7 @@ npx expo export -p web   # static web build in dist/
 
 cd server
 npm run typecheck
-npm test                 # node:test, 407 tests (about eight minutes; two-person mode is the harness default, and the ops console file also runs in single-person mode)
+npm test                 # node:test, 431 tests (about ten minutes; two-person mode is the harness default, and the ops console file also runs in single-person mode)
 npm run test:single      # the same suite with single-person mode as the harness default
 ```
 
@@ -672,6 +672,53 @@ the token only to the request whose payload matches exactly.
 
 With `STEP_UP_CONVERSIONS=1` the code has to be typed while the quote is still held
 (30 s on provider A's mock, 12 s on provider B's), which is tight. That is why it is off.
+
+### Biometric sign-in on a registered phone (`DEVICE_KEYS`, off by default)
+
+A client may let a phone's own check (Face ID, Touch ID, an Android fingerprint or face
+unlock) stand in for the password and the authenticator code **on that phone**: to sign
+in, and wherever a code is asked for. It is a choice; the password and the code always
+keep working. **It has never been run on a real phone** (see "Not production-ready and
+not verified"), which is one reason it is off unless a deployment sets `DEVICE_KEYS=on`.
+
+**How it works.** The phone makes a P-256 key pair inside its secure hardware (the Secure
+Enclave on iOS; StrongBox, or failing that the Trusted Execution Environment, on Android).
+The private key cannot be read or exported, each signature needs the owner's enrolled
+face or fingerprint at that moment (no passcode fallback), and the phone destroys the key
+if its biometrics are changed. The server keeps the public key as a "device" of that user.
+Nothing that can sign anybody in is stored by the app: it remembers only which registered
+phone it is.
+
+| | |
+|---|---|
+| Turn on | Signed in with password and code, **and** a fresh authenticator code for exactly this registration (`device.enrol`: key, name, platform), **and** the new key's signature over the registration and that one-time permission. A phone's signature is never accepted in place of the code here: a phone cannot vouch for another phone. At most `DEVICE_KEYS_MAX` (3) phones per person. |
+| Sign in | `POST /v1/auth/device/challenge {deviceId}` → a random question, usable once, for `DEVICE_CHALLENGE_SECONDS` (60). `POST /v1/auth/device/verify {challengeId, signature}` → an ordinary session. Two factors: the registered phone, and the biometric that unlocks its key. |
+| In place of a code | `POST /v1/step-up/device/challenge {action, payload, deviceId}` → a question that names the user's session (hashed), the company, the action and the SHA-256 of the canonical payload, so the signature covers the exact amount and payee. `POST /v1/step-up/device {challengeId, signature}` → the **same** one-time step-up token a code buys; everything after that is unchanged. The app checks that the question names the action and payload it is about to send before it lets the phone sign. |
+| Refusals | A wrong or malformed signature, a used or expired question, a question for another phone, person, session, action or payload, a removed phone and an account that cannot sign in all get one answer (`400 validation / device_invalid`). A phone nobody registered is still asked a question, which nothing can answer. Wrong signatures count against the same lockout as wrong codes. |
+| Remove | By the client, in the app (a fresh check for exactly that removal); by ops, from the client's page (staff password, oversight notice, notice to the client). **Every** phone is removed when the password is reset, when the authenticator is reset (asked for by staff or by the client), when the account is disabled, and when ops sign the client out everywhere. A removed phone's unanswered questions and unspent permissions go with it, and that it is still registered is checked again inside the transaction that writes the session or the permission. |
+| Told | Turning on and removing send the person a security email and an in-app notice naming the phone as they named it, and nothing else. Every registration, removal and failed use is in the audit log. |
+
+**What it does not do.** Changing the password while signed in (which already needs the
+current password and a code) keeps the phones. Removing one phone does not end a session
+that phone has already opened; "sign out everywhere" does both. The ops console never uses
+it. With `DEVICE_KEYS=off` the routes answer 404 and `capabilities.deviceKeys` is false, so
+the app shows nothing; registered phones are kept but cannot be used until it is on again.
+
+**In the app** everything native is behind one interface, `DeviceKeyStore`
+(`src/device/`): `isAvailable`, `kind`, `create`, `sign`, `remove`. The real one
+(`nativeDeviceKeyStore.ts`) uses `@animo-id/expo-secure-environment` for the key and
+`expo-local-authentication` only to learn whether the phone has a face or a fingerprint
+reader, for the wording. Neither module exists in Expo Go or in the web app; there, and on
+a phone with no biometrics enrolled, the feature is not offered and nothing else changes.
+Tests and the in-app demo use a stand-in (`fakeDeviceKeyStore.ts`), which is not
+cryptography. A cancelled or failed check is never a success: sign-in falls back to the
+password form and the step-up sheet becomes the code dialog.
+
+**Trying it on a phone** needs a development build: `npx expo run:ios --device` (a Mac
+with Xcode and an Apple developer account) or `npx expo run:android --device`, with
+`EXPO_PUBLIC_API_URL` set to a server the phone can reach over HTTPS that runs with
+`DEVICE_KEYS=on`. iOS 16.4 or later; Android 11 or later with a fingerprint or face
+enrolled that the phone rates as strong.
 
 ### Approvals
 
@@ -1259,7 +1306,11 @@ them.
   saved rate alerts. The one thing that can remain on the device is the pending record of
   a money movement whose outcome is still unknown (key and signature, per user).
 - After 2 minutes in the background (`INACTIVITY_LOCK_MS`) the app signs out. There is no
-  device unlock of any kind.
+  device unlock that brings a session back: on a phone its owner has registered (see
+  "Biometric sign-in on a registered phone") the phone's check starts a **new** session
+  with the server, and "Use password and code instead" is always there.
+- Settings shows "Sign in with Face ID" (worded for the phone) and the phones it is on
+  for, only where the phone and the server both support it.
 
 ## Ops console
 
@@ -2225,7 +2276,9 @@ happens, the policy is `WEB_APP_CSP` in `server/src/http/app.ts`.
 - fee, timing, rate or regulatory claims in customer-visible lines ("instantly",
   "live rates", "real-time", "guaranteed", "FCA", ...). Such wording belongs in
   `src/config/disclosures.ts`, and every value there must stay a bracketed placeholder;
-- any leftover device-unlock code, copy or dependency (the feature was removed).
+- biometric code in any form but the server-tied one: no stored secret released by a
+  biometric, no passcode fallback, no check that only unlocks the app; the two native
+  modules are imported in one file; the iOS usage text makes no claim.
 
 `secureTextEntry` (the platform's name for a password field) is the one allowed use of
 that word. The sign-in is not described with any assurance wording in the app; that slot
@@ -2255,6 +2308,11 @@ Not built:
   database, archived rather than dropped (see "Audit log"). It is not shipped anywhere
   else, so whoever holds both the file and the key can rewrite it. Reads (who looked at
   which balance) are not audited.
+- **Biometric sign-in on a real phone.** The server side and the app's logic are tested
+  (with a real P-256 key in the server tests and a stand-in key store in the app tests),
+  but no build with the native module has been made or run: the prompts, the key's
+  behaviour when biometrics change, and the module's errors are as its documentation
+  describes them, not as observed. It is off by default (`DEVICE_KEYS`).
 - **Secrets management**: credentials and the data encryption key are plain environment
   variables (in development the key is a file beside the database); there is no KMS or
   HSM. TOTP keys are encrypted in the database and decrypted in memory when checked.
