@@ -44,10 +44,10 @@ export async function confirmAction(confirmation: ActionConfirmation): Promise<b
   const session = useSession.getState().session;
   if (!stepUp || !session || !session.stepUpActions.includes(stepUp.action)) return true;
   // On a phone registered for it, the phone's own check is offered first; the code is always there instead.
-  const device = await deviceStepUpFor(stepUp.action).catch(() => null);
+  const device = await deviceStepUpFor(stepUp.action, stepUp.payload).catch(() => null);
   return requestStepUpCode({
     summary: confirmation.message,
     authorize: (code) => getAuthClient().authorizeAction(stepUp.action, stepUp.payload, code),
-    ...(device ? { device: { name: device.name, run: () => stepUpWithDevice(stepUp.action, stepUp.payload, device.enrolment, device.name, confirmation.title) } } : {}),
+    ...(device ? { device: { name: device.name, run: (stillWanted) => stepUpWithDevice(stepUp.action, stepUp.payload, device.enrolment, device.name, confirmation.title, stillWanted) } } : {}),
   });
 }

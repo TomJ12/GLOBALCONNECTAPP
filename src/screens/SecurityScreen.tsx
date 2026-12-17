@@ -14,6 +14,7 @@ import { Header } from '@/components/Header';
 import { Screen } from '@/components/Screen';
 import { InlineMessage } from '@/components/StateViews';
 import { TextField } from '@/components/TextField';
+import { reconcileEnrolment } from '@/device/deviceSignIn';
 import { useSingleFlight } from '@/hooks/useSingleFlight';
 import { formatDateTime } from '@/lib/dates';
 import { useSession } from '@/state/session';
@@ -34,6 +35,7 @@ export function SecurityScreen() {
   const queryClient = useQueryClient();
   const selfService = getAuthClient().selfService;
   const signOut = useSession((state) => state.signOut);
+  const phones = useSession((state) => state.session?.capabilities.deviceKeys === true);
   const close = () => (router.canGoBack() ? router.back() : router.replace('/settings'));
 
   const [current, setCurrent] = useState('');
@@ -66,6 +68,8 @@ export function SecurityScreen() {
       setRepeat('');
       setCode('');
       setPasswordDone(true);
+      // The backend removed every registered phone with the old password: this phone finds out from its list.
+      void reconcileEnrolment();
       void queryClient.invalidateQueries({ queryKey: ['own-sessions'] });
     } catch (caught) {
       const providerError = toProviderError(caught);
@@ -121,7 +125,7 @@ export function SecurityScreen() {
           <AppText variant="title" accessibilityRole="header">
             Change password
           </AppText>
-          <AppText tone="muted">Needs your current password and a code from your authenticator app. Your other signed-in sessions are signed out.</AppText>
+          <AppText tone="muted">{`Needs your current password and a code from your authenticator app. Your other signed-in sessions are signed out${phones ? ', and signing in with a phone’s own check is turned off on every phone (turn it on again in Settings)' : ''}.`}</AppText>
           {passwordErrors.general ? <InlineMessage tone="danger">{passwordErrors.general}</InlineMessage> : null}
           {passwordDone ? <InlineMessage tone="info">Your password has been changed.</InlineMessage> : null}
           <TextField label="Current password" value={current} onChangeText={setCurrent} error={passwordErrors.current} secureTextEntry autoCapitalize="none" autoCorrect={false} autoComplete="current-password" maxLength={200} testID="security-current-password" />
@@ -178,6 +182,7 @@ export function SecurityScreen() {
             <View key={session.id} style={styles.session} testID={`session-${session.current ? 'current' : 'other'}`}>
               <View style={styles.sessionText}>
                 <AppText variant="label">{session.current ? `${session.device} (this one)` : session.device}</AppText>
+                {session.phone ? <AppText variant="caption" tone="muted">{`Signed in with the phone’s own check: ${session.phone}. Removing that phone in Settings ends this session.`}</AppText> : null}
                 <AppText variant="caption" tone="muted">{`Signed in about ${formatDateTime(session.signedInAt)}. Last active about ${formatDateTime(session.lastActiveAt)}.`}</AppText>
               </View>
               <Button label={session.current ? 'Sign out' : 'End'} variant="ghost" onPress={() => end.run(session)} disabled={end.busy} testID={`end-session-${session.current ? 'current' : 'other'}`} />

@@ -76,7 +76,7 @@ export function createDemoBackend(options: DemoBackendOptions): DemoBackend {
     company: DEMO_COMPANY,
     role: 'admin',
     capabilities: { forwardContracts: true, paymentApprovals: true, deviceKeys: withDeviceKeys },
-    stepUpActions: ['payment.create', 'payment.approve', 'payment.reject', 'beneficiary.create', ...(withDeviceKeys ? (['device.enrol', 'device.remove'] as const) : [])],
+    stepUpActions: ['payment.create', 'payment.approve', 'payment.reject', 'beneficiary.create', 'account.sign_out_everywhere', ...(withDeviceKeys ? (['device.enrol', 'device.remove'] as const) : [])],
   });
 
   const openSession = async (email: string): Promise<Session> => {
@@ -158,8 +158,10 @@ export function createDemoBackend(options: DemoBackendOptions): DemoBackend {
     },
     async stepUpChallenge(action, payload, deviceId) {
       if (!user) throw new ProviderError('unauthorized');
-      // Registering a phone takes the authenticator code: no phone can vouch for another.
-      if (action === 'device.enrol' || !phones.some((item) => item.id === deviceId && item.owner === user?.email)) throw invalid();
+      // Registering a phone and signing out everywhere take the authenticator code, and so does removing ANOTHER
+      // phone: a phone answers only for itself.
+      const forAnother = action === 'device.remove' && (payload as { deviceId?: unknown } | null)?.deviceId !== deviceId;
+      if (action === 'device.enrol' || action === 'account.sign_out_everywhere' || forAnother || !phones.some((item) => item.id === deviceId && item.owner === user?.email)) throw invalid();
       return ask(deviceId, 'step_up', true, { action, payload: payloadHash(payload), owner: user.email });
     },
     async authorizeAction(action, payload, challengeId, signature) {
@@ -169,10 +171,24 @@ export function createDemoBackend(options: DemoBackendOptions): DemoBackend {
       phone.lastUsedAt = new Date().toISOString();
       if (action === 'device.remove') deviceGrants.set(`${action}:${canonicalJson(payload)}`, 'by-phone');
     },
+    discardAuthorization(action, payload) {
+      deviceGrants.delete(`${action}:${canonicalJson(payload)}`);
+    },
   };
 
   const auth: AuthClient = {
     deviceKeys: withDeviceKeys ? deviceKeys : null,
+    /** As the server does: a fresh CODE, then every phone of the person is removed and they are signed out. */
+    async signOutEverywhere() {
+      if (!user) throw new ProviderError('unauthorized');
+      const key = `account.sign_out_everywhere:${canonicalJson({})}`;
+      if (!deviceGrants.has(key)) throw new ProviderError('forbidden', { reason: 'step_up_required' });
+      deviceGrants.delete(key);
+      const owner = user.email;
+      for (let index = phones.length - 1; index >= 0; index -= 1) if (phones[index]?.owner === owner) phones.splice(index, 1);
+      for (const [id, question] of questions) if (!phones.some((item) => item.id === question.deviceId)) questions.delete(id);
+      await auth.signOut();
+    },
     sampleCode: DEMO_CODE,
     selfService: null,
     notifications: null,
@@ -235,7 +251,7 @@ export function createDemoBackend(options: DemoBackendOptions): DemoBackend {
     async authorizeAction(action, payload, code: string): Promise<void> {
       if (code.trim() !== DEMO_CODE) throw new ProviderError('validation', { reason: 'invalid_code' });
       // A fresh check for registering or removing a phone is kept, to be spent on exactly that.
-      if (withDeviceKeys && (action === 'device.enrol' || action === 'device.remove')) {
+      if (action === 'account.sign_out_everywhere' || (withDeviceKeys && (action === 'device.enrol' || action === 'device.remove'))) {
         made += 1;
         deviceGrants.set(`${action}:${canonicalJson(payload)}`, `demo-permission-${made}`);
       }

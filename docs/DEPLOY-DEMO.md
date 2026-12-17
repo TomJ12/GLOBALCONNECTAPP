@@ -293,7 +293,8 @@ and it has not been run on a real phone yet. To try it, set it on, then build th
 for a phone with this server's address (`EXPO_PUBLIC_API_URL=https://<your-app>.fly.dev
 npx expo run:ios --device`, or `run:android`); the README section "Biometric sign-in on
 a registered phone" says what it does. `fly secrets unset DEVICE_KEYS` turns it off
-again; phones already registered are kept but cannot be used while it is off.
+again; phones already registered are kept but cannot be used while it is off, the
+sessions they opened end, and staff can still remove them from a client's page.
 Only use addresses you own: this is a demo with sample accounts, and the footer of every
 email is still a placeholder.
 

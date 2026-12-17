@@ -5,7 +5,7 @@ import { DEMO_CODE } from '@/api/adapters/demoBackend';
 import type { DeviceKeysClient } from '@/api/auth';
 import { ProviderError } from '@/api/errors';
 import { biometricName, getDeviceKeyStore, noDeviceKeyStore, setDeviceKeyStore } from '@/device/DeviceKeyStore';
-import { deviceSignInStatus, deviceStepUpFor, readEnrolment, signInWithDevice, stepUpWithDevice, turnOnDeviceSignIn } from '@/device/deviceSignIn';
+import { deviceSignInStatus, deviceStepUpFor, readEnrolment, reconcileEnrolment, signInWithDevice, stepUpWithDevice, turnOnDeviceSignIn } from '@/device/deviceSignIn';
 import { createFakeDeviceKeyStore, fakeSignature, type FakeDeviceKeyStore } from '@/device/fakeDeviceKeyStore';
 import { enrolmentMessage, isSignInQuestion, isStepUpQuestion, payloadHash } from '@/device/messages';
 import { useSession } from '@/state/session';
@@ -222,16 +222,89 @@ describe('signing in with the phone', () => {
     await expect(keys().completeSignIn(fourth.challengeId, await sign(fourth.message))).rejects.toMatchObject(refusal);
   });
 
-  it('when the backend no longer knows the phone, signing in falls back and the phone forgets its registration and deletes its key', async () => {
+  it('a refusal by the backend at sign-in does NOT throw the key away: the registration is kept, and forgotten only once the backend’s own list (read after signing in) no longer has this phone', async () => {
     const device = await enrolAndSignOut();
     await startTestSession('finance@example.com', { stepUp: true });
     await getAuthClient().authorizeAction('device.remove', { deviceId: device.id }, DEMO_CODE);
     await keys().remove(device.id); // as if removed from elsewhere: this phone was not told
     await useSession.getState().signOut();
-    expect(await readEnrolment()).not.toBeNull();
-    expect(await signInWithDevice()).toMatchObject({ ok: false, problem: 'no_longer_set_up' });
+    // Signed out, the app cannot know WHY it was refused (removed? a question that ran out? this phone locked for a while?).
+    expect(await signInWithDevice()).toMatchObject({ ok: false, problem: 'refused' });
+    expect(await readEnrolment()).toMatchObject({ deviceId: device.id });
+    expect(phone.keys.size).toBe(1);
+    // Signed in (with password and code), the backend's list is the authority: the phone is not on it.
+    await startTestSession('finance@example.com', { stepUp: true });
+    expect(await reconcileEnrolment()).toBe(false);
     expect(await readEnrolment()).toBeNull();
     expect(phone.keys.size).toBe(0);
+  });
+
+  it('a refusal while the phone IS still registered (its biometric path locked for a while, say) forgets nothing, signed out or signed in', async () => {
+    const device = await enrolAndSignOut();
+    const refusal = new ProviderError('validation', { reason: 'device_invalid' });
+    jest.spyOn(keys(), 'completeSignIn').mockRejectedValueOnce(refusal);
+    expect(await signInWithDevice()).toMatchObject({ ok: false, problem: 'refused' });
+    expect(await readEnrolment()).not.toBeNull();
+    // Signed in: a refused step-up asks the list, finds the phone there, and keeps it.
+    await startTestSession('finance@example.com', { stepUp: true });
+    const offer = await deviceStepUpFor('payment.create', PAYMENT);
+    jest.spyOn(keys(), 'authorizeAction').mockRejectedValueOnce(refusal);
+    expect(await stepUpWithDevice('payment.create', PAYMENT, offer!.enrolment, offer!.name, 'Send?')).toMatchObject({ ok: false, problem: 'refused' });
+    expect(await readEnrolment()).toMatchObject({ deviceId: device.id });
+    expect(await reconcileEnrolment()).toBe(true);
+    // The list cannot be read: nothing is concluded from that.
+    jest.spyOn(keys(), 'list').mockRejectedValueOnce(new Error('offline'));
+    expect(await reconcileEnrolment()).toBe(true);
+    expect(await readEnrolment()).not.toBeNull();
+    // Somebody else signed in on this phone: their list says nothing about the owner's registration.
+    await useSession.getState().signOut();
+    await startTestSession('approver@example.com', { stepUp: true });
+    expect(await reconcileEnrolment()).toBe(true);
+    expect(await readEnrolment()).toMatchObject({ deviceId: device.id });
+    expect(phone.keys.size).toBe(1);
+  });
+
+  it('a refused step-up for a phone that is gone from the list is "no longer set up", and only then is the key deleted', async () => {
+    await startTestSession('finance@example.com', { stepUp: true });
+    const device = await enrolTestPhone();
+    const offer = await deviceStepUpFor('payment.create', PAYMENT);
+    // Removed behind the app's back.
+    await getAuthClient().authorizeAction('device.remove', { deviceId: device.id }, DEMO_CODE);
+    await keys().remove(device.id);
+    expect(await stepUpWithDevice('payment.create', PAYMENT, offer!.enrolment, offer!.name, 'Send?')).toMatchObject({ ok: false, problem: 'no_longer_set_up' });
+    expect(await readEnrolment()).toBeNull();
+    expect(phone.keys.size).toBe(0);
+  });
+
+  it('a question that ran out while the prompt was up is not sent: the phone is simply asked again (once)', async () => {
+    const device = await enrolAndSignOut();
+    const complete = jest.spyOn(keys(), 'completeSignIn');
+    const realSign = phone.sign.bind(phone);
+    // The first prompt takes longer than the question lasts.
+    let now = Date.now();
+    jest.spyOn(Date, 'now').mockImplementation(() => now);
+    let slow = 1;
+    jest.spyOn(phone, 'sign').mockImplementation(async (...args) => {
+      if (slow > 0) {
+        slow -= 1;
+        now += 61_000;
+      }
+      return realSign(...args);
+    });
+    const outcome = await signInWithDevice();
+    expect(outcome).toMatchObject({ ok: true });
+    expect(phone.prompts).toHaveLength(2);
+    expect(complete).toHaveBeenCalledTimes(1);
+    expect(complete.mock.calls[0]?.[0]).toBe(/challenge: (\S+)/.exec(phone.prompts[1]?.message ?? '')?.[1]);
+    expect(await readEnrolment()).toMatchObject({ deviceId: device.id });
+
+    // Slow every time: asked twice, nothing sent, not signed in, and the registration is kept.
+    await useSession.getState().signOut();
+    complete.mockClear();
+    slow = 5;
+    expect(await signInWithDevice()).toMatchObject({ ok: false, problem: 'refused' });
+    expect(complete).not.toHaveBeenCalled();
+    expect(await readEnrolment()).not.toBeNull();
   });
 
   it('does not sign a "sign-in question" that is really something else', async () => {
@@ -300,6 +373,53 @@ describe('the phone in place of a code', () => {
     const outcome = await stepUpWithDevice('payment.create', PAYMENT, offer.enrolment, offer.name, 'Send?');
     expect(outcome.ok).toBe(false);
     expect(authorize).not.toHaveBeenCalled();
+  });
+
+  it('a phone answers only for itself: removing ANOTHER phone, registering one and signing out everywhere are never offered to it, and the backend refuses to ask it', async () => {
+    const { device } = await enrolled();
+    expect(await deviceStepUpFor('device.remove', { deviceId: device.id })).not.toBeNull();
+    expect(await deviceStepUpFor('device.remove', { deviceId: 'dev_another' })).toBeNull();
+    expect(await deviceStepUpFor('device.remove')).toBeNull();
+    expect(await deviceStepUpFor('account.sign_out_everywhere', {})).toBeNull();
+    expect(await deviceStepUpFor('device.enrol', {})).toBeNull();
+    for (const [action, payload] of [['device.remove', { deviceId: 'dev_another' }], ['account.sign_out_everywhere', {}], ['device.enrol', {}]] as const) {
+      await expect(keys().stepUpChallenge(action, payload, device.id)).rejects.toMatchObject({ reason: 'device_invalid' });
+    }
+    await expect(keys().stepUpChallenge('device.remove', { deviceId: device.id }, device.id)).resolves.toBeDefined();
+  });
+
+  it('a result that is no longer wanted is not a success: cancelled while the prompt was up, nothing is sent; cancelled while it was being sent, the permission is thrown away', async () => {
+    const { device, offer } = await enrolled();
+    const authorize = jest.spyOn(keys(), 'authorizeAction');
+    const discard = jest.spyOn(keys(), 'discardAuthorization');
+    // Cancelled during the prompt.
+    expect(await stepUpWithDevice('payment.create', PAYMENT, offer.enrolment, offer.name, 'Send?', () => false)).toMatchObject({ ok: false, problem: 'cancelled' });
+    expect(phone.prompts).toHaveLength(1);
+    expect(authorize).not.toHaveBeenCalled();
+    // Cancelled while the answer was on its way: the permission the backend gave is not kept.
+    let wanted = true;
+    authorize.mockImplementationOnce(async (...args) => {
+      await Promise.resolve();
+      wanted = false;
+      authorize.mockRestore();
+      return keys().authorizeAction(...args);
+    });
+    const removal = { deviceId: device.id };
+    expect(await stepUpWithDevice('device.remove', removal, offer.enrolment, offer.name, 'Remove?', () => wanted)).toMatchObject({ ok: false, problem: 'cancelled' });
+    expect(discard).toHaveBeenCalledWith('device.remove', removal);
+    await expect(keys().remove(device.id)).rejects.toMatchObject({ reason: 'step_up_required' });
+    expect((await keys().list()).items).toHaveLength(1);
+  });
+
+  it('sign out everywhere (in the demo as on the server) takes the code, removes every phone and ends the session', async () => {
+    const { device } = await enrolled();
+    const everywhere = getAuthClient().signOutEverywhere;
+    await expect(everywhere?.()).rejects.toMatchObject({ reason: 'step_up_required' });
+    await getAuthClient().authorizeAction('account.sign_out_everywhere', {}, DEMO_CODE);
+    await everywhere?.();
+    await expect(getProviderClient().listBalances()).rejects.toMatchObject({ kind: 'unauthorized' });
+    const question = await keys().signInChallenge(device.id);
+    await expect(keys().completeSignIn(question.challengeId, await phone.sign([...phone.keys.keys()][0] ?? '', question.message, 'p'))).rejects.toMatchObject({ reason: 'device_invalid' });
   });
 
   it('is offered only to the person who registered this phone', async () => {

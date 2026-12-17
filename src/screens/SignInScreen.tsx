@@ -14,7 +14,7 @@ import { TextField } from '@/components/TextField';
 import { APP_NAME } from '@/config/app';
 import { brand } from '@/config/brand';
 import { disclosures } from '@/config/disclosures';
-import { deviceSignInStatus, signInWithDevice, type DeviceSignInStatus } from '@/device/deviceSignIn';
+import { deviceSignInStatus, reconcileEnrolment, signInWithDevice, type DeviceSignInStatus } from '@/device/deviceSignIn';
 import { useCompleteSignIn, useSelectCompany, useSignIn } from '@/hooks/queries';
 import { useSingleFlight } from '@/hooks/useSingleFlight';
 import { isValidEmail } from '@/lib/validation';
@@ -77,8 +77,11 @@ export function SignInScreen() {
 
   /** Signed in (by code or by phone): into the session, or on to the choice of company. */
   const finish = (result: SignInResult) => {
-    if (result.session) startSession(result.session);
-    else if (result.companies.length === 0) {
+    if (result.session) {
+      startSession(result.session);
+      // Signed in: if this phone was registered, ask the backend whether it still is (and forget it only if not).
+      void reconcileEnrolment();
+    } else if (result.companies.length === 0) {
       setError('Your sign-in is not linked to a company yet. Contact Global Connect.');
       void getAuthClient().signOut();
       setStage({ name: 'credentials' });
@@ -175,7 +178,8 @@ export function SignInScreen() {
       {deviceFirst && device ? (
         <View style={styles.block}>
           <Button label={`Sign in with ${device.name}`} onPress={submitDevice.run} loading={submitDevice.busy} testID="sign-in-device" />
-          <Button label="Use password and code instead" variant="onDark" onPress={() => setUsePassword(true)} disabled={submitDevice.busy} testID="sign-in-use-password" />
+          {/* NEVER disabled: if the phone's prompt does not come back, the password and the code are still one press away. */}
+          <Button label="Use password and code instead" variant="onDark" onPress={() => setUsePassword(true)} testID="sign-in-use-password" />
         </View>
       ) : null}
 

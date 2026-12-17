@@ -4,7 +4,7 @@ import { Platform, StyleSheet, Switch, View } from 'react-native';
 import { getAuthClient } from '@/api';
 import { toProviderError } from '@/api/errors';
 import type { RegisteredDevice } from '@/api/types';
-import { afterDeviceRemoved, DEVICE_NAME_MAX, deviceSignInStatus, turnOnDeviceSignIn, type DeviceSignInStatus } from '@/device/deviceSignIn';
+import { afterDeviceRemoved, DEVICE_NAME_MAX, deviceSignInStatus, reconcileEnrolment, turnOnDeviceSignIn, type DeviceSignInStatus } from '@/device/deviceSignIn';
 import { useSingleFlight } from '@/hooks/useSingleFlight';
 import { confirmAction } from '@/lib/confirmAction';
 import { formatDateTime } from '@/lib/dates';
@@ -34,16 +34,29 @@ export function DeviceSignInCard() {
   const [name, setName] = useState(Platform.OS === 'android' ? 'My Android phone' : 'My iPhone');
   const [error, setError] = useState<string | null>(null);
 
+  const signOut = useSession((state) => state.signOut);
   const load = useCallback(async () => {
-    const next = await deviceSignInStatus(accepts);
-    setStatus(next);
-    if (!next.offered) return;
-    try {
-      setDevices((await getAuthClient().deviceKeys?.list()) ?? null);
-    } catch (caught) {
-      setError(toProviderError(caught).userMessage);
+    const first = await deviceSignInStatus(accepts);
+    if (!first.offered) {
+      setStatus(first);
+      return;
     }
-  }, [accepts]);
+    try {
+      const list = (await getAuthClient().deviceKeys?.list()) ?? null;
+      // The backend's list decides whether this phone is still registered (it is forgotten only if it is not there).
+      if (list) await reconcileEnrolment(list.items);
+      setDevices(list);
+    } catch (caught) {
+      const providerError = toProviderError(caught);
+      // The session ended (it was one the removed phone had opened, say): signed out, in the usual way.
+      if (providerError.kind === 'unauthorized') {
+        void signOut('expired');
+        return;
+      }
+      setError(providerError.userMessage);
+    }
+    setStatus(await deviceSignInStatus(accepts));
+  }, [accepts, signOut]);
   useEffect(() => {
     let live = true;
     void deviceSignInStatus(accepts).then(async (next) => {
@@ -52,7 +65,11 @@ export function DeviceSignInCard() {
       if (!next.offered) return;
       try {
         const list = (await getAuthClient().deviceKeys?.list()) ?? null;
-        if (live) setDevices(list);
+        if (list) await reconcileEnrolment(list.items);
+        const after = await deviceSignInStatus(accepts);
+        if (!live) return;
+        setDevices(list);
+        setStatus(after);
       } catch (caught) {
         if (live) setError(toProviderError(caught).userMessage);
       }
@@ -87,7 +104,7 @@ export function DeviceSignInCard() {
     setError(null);
     const confirmed = await confirmAction({
       title: 'Remove this phone?',
-      message: `"${device.name}" will no longer be able to sign in with its own check. Your password and authenticator code are not changed.`,
+      message: `"${device.name}" will no longer be able to sign in with its own check, and is signed out wherever it had signed in that way. Your password and authenticator code are not changed.`,
       confirmLabel: 'Remove phone',
       tone: 'danger',
       stepUp: { action: 'device.remove', payload: { deviceId: device.id } },

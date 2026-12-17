@@ -74,13 +74,18 @@ function StepUpDialog() {
   const [choseCode, setChoseCode] = useState(false);
   const byDevice = useSingleFlight(async () => {
     if (!current?.device) return;
+    // THIS request, and no other: a result that arrives after the person has cancelled (or after another request
+    // has taken its place) settles nothing, and `run` is told so that it keeps no permission either.
+    const { id } = current;
+    const stillWanted = () => useStepUpStore.getState().current?.id === id;
     let outcome: Awaited<ReturnType<NonNullable<typeof device>['run']>>;
     try {
-      outcome = await current.device.run();
+      outcome = await current.device.run(stillWanted);
     } catch {
       outcome = { ok: false, message: `${current.device.name} did not confirm it was you.` };
     }
-    if (outcome.ok === true) settle(true);
+    if (!stillWanted()) return;
+    if (outcome.ok === true) settle(true, id);
     else {
       // (If the person had already chosen the code, the dialog they are typing into is left alone.)
       setNote(`${outcome.message} Enter a code from your authenticator app instead.`);

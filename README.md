@@ -683,26 +683,47 @@ not verified"), which is one reason it is off unless a deployment sets `DEVICE_K
 
 **How it works.** The phone makes a P-256 key pair inside its secure hardware (the Secure
 Enclave on iOS; StrongBox, or failing that the Trusted Execution Environment, on Android).
-The private key cannot be read or exported, each signature needs the owner's enrolled
-face or fingerprint at that moment (no passcode fallback), and the phone destroys the key
-if its biometrics are changed. The server keeps the public key as a "device" of that user.
-Nothing that can sign anybody in is stored by the app: it remembers only which registered
-phone it is.
+As the app asks for it, the private key cannot be read or exported, each signature needs
+the owner's enrolled face or fingerprint at that moment (no passcode in its place), and
+the phone destroys the key if its biometrics are changed. The server keeps the public key
+as a "device" of that user. Nothing that can sign anybody in is stored by the app: it
+remembers only which registered phone it is.
+
+**What the server cannot know.** The server cannot tell a key held in a phone’s secure
+hardware from one made in software. There is no attestation: iOS offers none for these
+keys; Android does (the library can return a certificate chain), but checking it properly
+needs the platform's root certificates, its revocation list and the app's signing
+identity, none of which this build has, and a check that is half done would only look
+like one. What follows: the protection that "the key cannot leave the phone" is what the
+**app** does, not something the server verifies. Somebody who already has a signed-in
+session **and** a fresh authenticator code could register a key that lives in software
+and use it afterwards without the phone. That needs both of the factors the feature
+stands in for, the owner is told by email and in the app the moment any phone is
+registered, and every phone is removed by a password change or reset, an authenticator
+reset, "sign out everywhere" and by staff.
 
 | | |
 |---|---|
-| Turn on | Signed in with password and code, **and** a fresh authenticator code for exactly this registration (`device.enrol`: key, name, platform), **and** the new key's signature over the registration and that one-time permission. A phone's signature is never accepted in place of the code here: a phone cannot vouch for another phone. At most `DEVICE_KEYS_MAX` (3) phones per person. |
-| Sign in | `POST /v1/auth/device/challenge {deviceId}` → a random question, usable once, for `DEVICE_CHALLENGE_SECONDS` (60). `POST /v1/auth/device/verify {challengeId, signature}` → an ordinary session. Two factors: the registered phone, and the biometric that unlocks its key. |
+| Turn on | Signed in with password and code, **and** a fresh authenticator code for exactly this registration (`device.enrol`: key, name, platform), **and** the new key's signature over the registration and that one-time permission. A phone's signature is never accepted in place of the code here: a phone cannot vouch for another phone. At most `DEVICE_KEYS_MAX` (3) phones per person. A key has one accepted spelling, so it cannot be registered twice. |
+| Sign in | `POST /v1/auth/device/challenge {deviceId}` → a random question, usable once, for `DEVICE_CHALLENGE_SECONDS` (60). `POST /v1/auth/device/verify {challengeId, signature}` → a session, which remembers the phone that opened it. Two factors: the registered phone, and the biometric that unlocks its key. Asking is never refused and answers the same for an id that is nobody's; a phone has at most 20 questions waiting per purpose, and the oldest makes room. |
 | In place of a code | `POST /v1/step-up/device/challenge {action, payload, deviceId}` → a question that names the user's session (hashed), the company, the action and the SHA-256 of the canonical payload, so the signature covers the exact amount and payee. `POST /v1/step-up/device {challengeId, signature}` → the **same** one-time step-up token a code buys; everything after that is unchanged. The app checks that the question names the action and payload it is about to send before it lets the phone sign. |
-| Refusals | A wrong or malformed signature, a used or expired question, a question for another phone, person, session, action or payload, a removed phone and an account that cannot sign in all get one answer (`400 validation / device_invalid`). A phone nobody registered is still asked a question, which nothing can answer. Wrong signatures count against the same lockout as wrong codes. |
-| Remove | By the client, in the app (a fresh check for exactly that removal); by ops, from the client's page (staff password, oversight notice, notice to the client). **Every** phone is removed when the password is reset, when the authenticator is reset (asked for by staff or by the client), when the account is disabled, and when ops sign the client out everywhere. A removed phone's unanswered questions and unspent permissions go with it, and that it is still registered is checked again inside the transaction that writes the session or the permission. |
-| Told | Turning on and removing send the person a security email and an in-app notice naming the phone as they named it, and nothing else. Every registration, removal and failed use is in the audit log. |
+| Code only | Registering a phone, **removing a different phone**, and "sign out everywhere". A phone's signature answers for payments and the like, and for removing **itself**; it cannot switch another phone off. |
+| Refusals | A wrong or malformed signature, a used or expired question, a question for another phone, person, session, action or payload, a removed phone, a phone whose own lock is running and an account that cannot sign in all get one answer (`400 validation / device_invalid`). Only "low-S" signatures in canonical base64url are accepted (the app normalises what the hardware returns, `src/device/lowS.ts`). |
+| Wrong signatures | Counted **per phone**, not per person: five from one network (fifty across networks) lock **that phone's** biometric path for a while, on record (`client.device.lockout`). The owner's password and code are counted elsewhere and are not locked by anything done in a phone's name; nor is the owner emailed that their account is locked, because it is not. The other way round, a lock on the password does not stop a registered phone: it is a different pair of factors. |
+| Reset in waiting | A sign-in or a step-up by the owner's phone cancels an authenticator reset that is waiting out its delay, exactly as a sign-in with password and code does. |
+| Remove | By the client, in the app (a fresh check for exactly that removal); by ops, from the client's page (staff password, oversight notice, notice to the client). Removing a phone **ends the sessions that phone opened**, with the questions put to it and the permissions it gave, in one transaction. **Every** phone is removed when the password is changed or reset, when the authenticator is reset (asked for by staff or by the client), when the account is disabled (and again when it is re-enabled), and by "sign out everywhere" (the client's own, in Settings, or ops' "Revoke all sessions"). Each of those is one transaction with its cause: the password is not saved, or the person not disabled, unless the phones are gone. |
+| Told | Turning on and removing send the person a security email and an in-app notice naming the phone as they named it, and nothing else. Every registration, removal and failed use of a real question is in the audit log, where a phone appears by its name and a reference, never by its id; the ops console does the same. |
 
-**What it does not do.** Changing the password while signed in (which already needs the
-current password and a code) keeps the phones. Removing one phone does not end a session
-that phone has already opened; "sign out everywhere" does both. The ops console never uses
-it. With `DEVICE_KEYS=off` the routes answer 404 and `capabilities.deviceKeys` is false, so
-the app shows nothing; registered phones are kept but cannot be used until it is on again.
+**What it does not do.** A phone gives no more access than password and code would:
+removed from a company, or the company deactivated, a phone's session loses the company
+at once and a new sign-in by phone gets none. The ops console never uses it.
+
+**Switched off** (`DEVICE_KEYS=off`, the default; it is read at start-up). The routes
+answer 404 and `capabilities.deviceKeys` is false, so the app shows nothing. A session
+that a phone opened stops being valid and a permission that a phone's signature bought
+is worth nothing. Registrations are **kept but unusable**: they work again if it is
+switched back on. A client cannot remove one while it is off (the route is gone); staff
+still can, from the client's page, and everything that removes every phone still does.
 
 **In the app** everything native is behind one interface, `DeviceKeyStore`
 (`src/device/`): `isAvailable`, `kind`, `create`, `sign`, `remove`. The real one
@@ -712,7 +733,16 @@ reader, for the wording. Neither module exists in Expo Go or in the web app; the
 a phone with no biometrics enrolled, the feature is not offered and nothing else changes.
 Tests and the in-app demo use a stand-in (`fakeDeviceKeyStore.ts`), which is not
 cryptography. A cancelled or failed check is never a success: sign-in falls back to the
-password form and the step-up sheet becomes the code dialog.
+password form ("Use password and code instead" is never disabled) and the step-up sheet
+becomes the code dialog. A refusal by the server does not make the app throw the key
+away: a question that ran out at the prompt is simply asked again, and the registration
+is forgotten only when the server's own list of the person's phones no longer has it
+(or the phone says the key is gone).
+
+**The two native dependencies** are pinned to exact versions. `expo-local-authentication`
+is Expo's own. `@animo-id/expo-secure-environment` 0.3.0 is a 0.x library, built against
+Expo 56 (it declares `expo >= 53`), with a handful of transitive packages on version
+ranges: it is **unproven on SDK 58 until a development build has been made and run**.
 
 **Trying it on a phone** needs a development build: `npx expo run:ios --device` (a Mac
 with Xcode and an Apple developer account) or `npx expo run:android --device`, with
@@ -1311,6 +1341,9 @@ them.
   with the server, and "Use password and code instead" is always there.
 - Settings shows "Sign in with Face ID" (worded for the phone) and the phones it is on
   for, only where the phone and the server both support it.
+- Settings also has "Sign out everywhere": after the authenticator code (never a phone's
+  check) it ends every session, this one included, and turns biometric sign-in off on
+  every phone. The list of sessions under Security says which were opened by which phone.
 
 ## Ops console
 
@@ -2277,8 +2310,12 @@ happens, the policy is `WEB_APP_CSP` in `server/src/http/app.ts`.
   "live rates", "real-time", "guaranteed", "FCA", ...). Such wording belongs in
   `src/config/disclosures.ts`, and every value there must stay a bracketed placeholder;
 - biometric code in any form but the server-tied one: no stored secret released by a
-  biometric, no passcode fallback, no check that only unlocks the app; the two native
-  modules are imported in one file; the iOS usage text makes no claim.
+  biometric, no passcode in place of the biometric, no check that only brings the app back;
+  the two native modules are imported in one file and pinned to exact versions; the iOS
+  usage text makes no claim. This README is scanned too: the earlier form is named
+  nowhere in it, no assurance is given about biometric sign-in, and it must say that the
+  feature has not run on a real phone and that the server cannot tell a hardware key
+  from a software one.
 
 `secureTextEntry` (the platform's name for a password field) is the one allowed use of
 that word. The sign-in is not described with any assurance wording in the app; that slot

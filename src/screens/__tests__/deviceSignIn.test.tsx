@@ -4,6 +4,7 @@ import { act, fireEvent, screen, waitFor } from '@testing-library/react-native';
 import { getAuthClient, getProviderClient } from '@/api';
 import { DEMO_CODE } from '@/api/adapters/demoBackend';
 import type { DeviceKeysClient } from '@/api/auth';
+import { ProviderError } from '@/api/errors';
 import { setDeviceKeyStore } from '@/device/DeviceKeyStore';
 import { readEnrolment } from '@/device/deviceSignIn';
 import { createFakeDeviceKeyStore, type FakeDeviceKeyStore } from '@/device/fakeDeviceKeyStore';
@@ -98,6 +99,31 @@ describe('sign-in screen on a registered phone', () => {
     await expect(getProviderClient().listBalances()).rejects.toMatchObject({ kind: 'unauthorized' });
     // A phone whose key is gone is not offered again; one that was only cancelled is.
     expect(screen.queryByTestId('sign-in-device-again') !== null).toBe(problem !== 'invalidated');
+  });
+
+  it('"Use password and code instead" is NEVER disabled: with the phone’s prompt up and not coming back, the password form is one press away', async () => {
+    await registeredPhone();
+    jest.spyOn(phone, 'sign').mockImplementation(() => new Promise<string>(() => undefined)); // never settles
+    await renderScreen(<SignInScreen />);
+    await fireEvent.press(await screen.findByTestId('sign-in-device'));
+    await waitFor(() => expect(phone.sign).toHaveBeenCalled());
+    expect(screen.getByTestId('sign-in-use-password')).toBeEnabled();
+    await fireEvent.press(screen.getByTestId('sign-in-use-password'));
+    expect(screen.getByTestId('sign-in-email')).toBeOnTheScreen();
+    expect(screen.getByTestId('sign-in-password')).toBeOnTheScreen();
+    expect(useSession.getState().session).toBeNull();
+  });
+
+  it('a refusal by the backend keeps the phone’s registration (it is offered again); the password and code work as always', async () => {
+    const device = await registeredPhone();
+    jest.spyOn(keys(), 'completeSignIn').mockRejectedValueOnce(new ProviderError('validation', { reason: 'device_invalid' }));
+    await renderScreen(<SignInScreen />);
+    await fireEvent.press(await screen.findByTestId('sign-in-device'));
+    expect(await screen.findByText(/That did not work with Face ID this time\./)).toBeOnTheScreen();
+    expect(screen.getByTestId('sign-in-device-again')).toBeOnTheScreen();
+    expect(await readEnrolment()).toMatchObject({ deviceId: device.id });
+    expect(phone.keys.size).toBe(1);
+    expect(useSession.getState().session).toBeNull();
   });
 
   it('a refusal by the backend signs nobody in either', async () => {
@@ -252,6 +278,52 @@ describe('the step-up sheet on a registered phone', () => {
     await waitFor(() => expect(settled).toBe(false));
   });
 
+  it('a check that comes back LATE settles only the request it was started for: cancelled, then another request, then the first check succeeds: the second is not answered by it and no permission is kept', async () => {
+    await signedInOnRegisteredPhone();
+    await renderScreen(<SignInScreen />);
+    let finishFirst: (outcome: { ok: true }) => void = () => undefined;
+    let firstStillWanted: (() => boolean) | null = null;
+    let first: boolean | null = null;
+    let second: boolean | null = null;
+    await act(async () => {
+      void requestStepUpCode({
+        summary: 'First payment',
+        authorize: async () => undefined,
+        device: {
+          name: 'Face ID',
+          run: (stillWanted) => {
+            firstStillWanted = stillWanted;
+            return new Promise((resolve) => {
+              finishFirst = resolve;
+            });
+          },
+        },
+      }).then((value) => {
+        first = value;
+      });
+    });
+    expect(await screen.findByRole('header', { name: 'Confirm with Face ID' })).toBeOnTheScreen();
+    await fireEvent.press(screen.getByTestId('step-up-cancel'));
+    await waitFor(() => expect(first).toBe(false));
+    // A different request is now on screen (code only).
+    await act(async () => {
+      void requestStepUpCode({ summary: 'Second payment', authorize: async () => undefined }).then((value) => {
+        second = value;
+      });
+    });
+    expect(await screen.findByText('Second payment')).toBeOnTheScreen();
+    // The first check now "succeeds".
+    expect((firstStillWanted as (() => boolean) | null)?.()).toBe(false);
+    await act(async () => {
+      finishFirst({ ok: true });
+      await sleep(20);
+    });
+    expect(second).toBeNull();
+    expect(screen.getByText('Second payment')).toBeOnTheScreen();
+    await fireEvent.press(screen.getByTestId('step-up-cancel'));
+    await waitFor(() => expect(second).toBe(false));
+  });
+
   it('is the plain code dialog, as before, on a phone that is not registered and for somebody else’s registration', async () => {
     await startTestSession('finance@example.com', { stepUp: true });
     const create = jest.spyOn(getProviderClient(), 'createPayment');
@@ -375,6 +447,58 @@ describe('settings: "Sign in with Face ID"', () => {
     expect(await readEnrolment()).not.toBeNull();
   });
 
+  it('removing ANOTHER phone asks for the code straight away (this phone’s check is not offered for it)', async () => {
+    await startTestSession('finance@example.com', { stepUp: true });
+    await enrolTestPhone('Old phone');
+    await AsyncStorage.clear(); // this phone is now a different, registered one
+    const mine = await enrolTestPhone('This phone');
+    phone.prompts.length = 0;
+    const remove = jest.spyOn(keys(), 'remove');
+    await renderScreen(<SettingsScreen />);
+    await fireEvent.press(await screen.findByTestId('device-remove-other'));
+    await fireEvent.press(await screen.findByTestId('confirm-dialog-confirm'));
+    expect(await screen.findByText('Enter your authenticator code')).toBeOnTheScreen();
+    expect(screen.queryByTestId('step-up-device')).toBeNull();
+    expect(screen.queryByTestId('step-up-note')).toBeNull();
+    expect(phone.prompts).toHaveLength(0);
+    await fireEvent.changeText(screen.getByTestId('step-up-code'), DEMO_CODE);
+    await fireEvent.press(screen.getByTestId('step-up-confirm'));
+    await waitFor(() => expect(remove).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(screen.queryByTestId('device-remove-other')).toBeNull());
+    expect((await keys().list()).items.map((item) => item.id)).toEqual([mine.id]);
+    expect(await readEnrolment()).toMatchObject({ deviceId: mine.id });
+  });
+
+  it('a phone the backend’s list no longer has is forgotten when Settings reads the list; one it still has is kept', async () => {
+    await startTestSession('finance@example.com', { stepUp: true });
+    const device = await enrolTestPhone('Work phone');
+    await renderScreen(<SettingsScreen />);
+    expect(await screen.findByText('Work phone (this phone)')).toBeOnTheScreen();
+    expect(await readEnrolment()).not.toBeNull();
+    // Removed from elsewhere.
+    await getAuthClient().authorizeAction('device.remove', { deviceId: device.id }, DEMO_CODE);
+    await keys().remove(device.id);
+    await renderScreen(<SettingsScreen />);
+    await waitFor(async () => expect(await readEnrolment()).toBeNull());
+    expect(phone.keys.size).toBe(0);
+  });
+
+  it('when removing this phone ends the session (it was one the phone had opened), the app signs out in the usual way', async () => {
+    await startTestSession('finance@example.com', { stepUp: true });
+    await enrolTestPhone('Work phone');
+    // Once the phone is removed, the backend says the session is over.
+    const remove = jest.spyOn(keys(), 'remove');
+    const list = keys().list.bind(keys());
+    jest.spyOn(keys(), 'list').mockImplementation(() => (remove.mock.calls.length > 0 ? Promise.reject(new ProviderError('unauthorized')) : list()));
+    await renderScreen(<SettingsScreen />);
+    await fireEvent.press(await screen.findByTestId('device-remove-this'));
+    // (The phone's own check answers for its own removal.)
+    await fireEvent.press(await screen.findByTestId('confirm-dialog-confirm'));
+    await waitFor(() => expect(useSession.getState().session).toBeNull());
+    expect(useSession.getState().signedOutReason).toBe('expired');
+    expect(await readEnrolment()).toBeNull();
+  });
+
   it('at the limit, says so and does not offer to turn it on here', async () => {
     await startTestSession('finance@example.com', { stepUp: true });
     const { max } = await keys().list();
@@ -385,5 +509,61 @@ describe('settings: "Sign in with Face ID"', () => {
     expect(screen.getByTestId('device-sign-in-switch')).toBeDisabled();
     expect(screen.queryByTestId('device-sign-in-name')).toBeNull();
     expect(screen.getAllByTestId('device-remove-other')).toHaveLength(max);
+  });
+});
+
+describe('settings: "Sign out everywhere"', () => {
+  it('takes the authenticator code (never the phone’s check, even on a registered phone); then every phone is removed, this phone forgets its registration and the app is signed out', async () => {
+    await startTestSession('finance@example.com', { stepUp: true });
+    const device = await enrolTestPhone('Work phone');
+    phone.prompts.length = 0;
+    const everywhere = jest.spyOn(getAuthClient(), 'signOutEverywhere' as never);
+    await renderScreen(<SettingsScreen />);
+    await fireEvent.press(await screen.findByTestId('sign-out-everywhere'));
+    expect(await screen.findByText('Sign out everywhere?')).toBeOnTheScreen();
+    expect(screen.getByText(/signed out on every device, this one included, and signing in with a phone’s own check is turned off on every phone/)).toBeOnTheScreen();
+    await fireEvent.press(screen.getByTestId('confirm-dialog-confirm'));
+    expect(await screen.findByText('Enter your authenticator code')).toBeOnTheScreen();
+    expect(screen.queryByTestId('step-up-device')).toBeNull();
+    expect(phone.prompts).toHaveLength(0);
+    expect(everywhere).not.toHaveBeenCalled();
+    expect(useSession.getState().session).not.toBeNull();
+
+    await fireEvent.changeText(screen.getByTestId('step-up-code'), DEMO_CODE);
+    await fireEvent.press(screen.getByTestId('step-up-confirm'));
+    await waitFor(() => expect(useSession.getState().session).toBeNull());
+    expect(everywhere).toHaveBeenCalledTimes(1);
+    await waitFor(async () => expect(await readEnrolment()).toBeNull());
+    expect(phone.keys.size).toBe(0);
+    await expect(getProviderClient().listBalances()).rejects.toMatchObject({ kind: 'unauthorized' });
+    // The phone is gone on the backend too.
+    await startTestSession('finance@example.com', { stepUp: true });
+    expect((await keys().list()).items.map((item) => item.id)).not.toContain(device.id);
+    expect((await keys().list()).items).toEqual([]);
+  });
+
+  it('cancelled at the confirmation or at the code, or refused by the backend: still signed in, nothing removed', async () => {
+    await startTestSession('finance@example.com', { stepUp: true });
+    await enrolTestPhone('Work phone');
+    const everywhere = jest.spyOn(getAuthClient(), 'signOutEverywhere' as never) as unknown as jest.SpyInstance<Promise<void>, []>;
+    await renderScreen(<SettingsScreen />);
+    await fireEvent.press(await screen.findByTestId('sign-out-everywhere'));
+    await fireEvent.press(await screen.findByTestId('confirm-dialog-cancel'));
+    await fireEvent.press(screen.getByTestId('sign-out-everywhere'));
+    await fireEvent.press(await screen.findByTestId('confirm-dialog-confirm'));
+    await fireEvent.press(await screen.findByTestId('step-up-cancel'));
+    await sleep(20);
+    expect(everywhere).not.toHaveBeenCalled();
+    // Refused by the backend.
+    everywhere.mockRejectedValueOnce(new ProviderError('rate_limited'));
+    await fireEvent.press(screen.getByTestId('sign-out-everywhere'));
+    await fireEvent.press(await screen.findByTestId('confirm-dialog-confirm'));
+    await fireEvent.changeText(await screen.findByTestId('step-up-code'), DEMO_CODE);
+    await fireEvent.press(screen.getByTestId('step-up-confirm'));
+    await waitFor(() => expect(everywhere).toHaveBeenCalledTimes(1));
+    await sleep(20);
+    expect(useSession.getState().session).not.toBeNull();
+    expect(await readEnrolment()).not.toBeNull();
+    expect((await keys().list()).items).toHaveLength(1);
   });
 });

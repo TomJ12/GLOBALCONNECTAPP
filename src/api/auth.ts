@@ -80,11 +80,19 @@ export interface DeviceKeysClient {
   stepUpChallenge(action: StepUpAction, payload: unknown, deviceId: string): Promise<DeviceChallenge>;
   /** The phone's answer, in place of a code: the same one-time permission, kept and attached to the matching request. */
   authorizeAction(action: StepUpAction, payload: unknown, challengeId: string, signature: string): Promise<void>;
+  /** Throws away a permission that is waiting for this action and payload (the person cancelled while it was being fetched). */
+  discardAuthorization(action: StepUpAction, payload: unknown): void;
 }
 
 export interface AuthClient {
   /** Null where the backend has no such thing (the in-app demo, unless a test turns it on). */
   readonly deviceKeys: DeviceKeysClient | null;
+  /**
+   * "Sign out everywhere": ends every session of the person (this one too) and turns biometric sign-in off on
+   * every phone. A permission for `account.sign_out_everywhere` with `{}` must be waiting (by authenticator
+   * CODE). Null where there is no server to ask.
+   */
+  readonly signOutEverywhere: (() => Promise<void>) | null;
   /** Null where there is nothing to recover (the in-app demo). */
   readonly selfService: SelfServiceClient | null;
   /** Null in the in-app demo: nothing there sends notifications. */

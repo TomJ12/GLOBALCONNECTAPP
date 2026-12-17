@@ -15,6 +15,7 @@ import { Platform } from 'react-native';
 
 import { base64Url, utf8Bytes } from '@/lib/sha256';
 
+import { lowS } from './lowS';
 import { DeviceKeyError, noDeviceKeyStore, type BiometricKind, type DeviceKeyProblem, type DeviceKeyStore } from './DeviceKeyStore';
 
 type SecureEnvironment = typeof import('@animo-id/expo-secure-environment');
@@ -75,7 +76,8 @@ export function createNativeDeviceKeyStore(): DeviceKeyStore {
     },
     async sign(keyId, message, prompt) {
       try {
-        return base64Url(await secure.sign(keyId, utf8Bytes(message), { prompt: { title: prompt } }));
+        // (The hardware returns either of the two valid signatures; the server takes the low-S one: lowS.ts.)
+        return base64Url(lowS(await secure.sign(keyId, utf8Bytes(message), { prompt: { title: prompt } })));
       } catch (error) {
         throw new DeviceKeyError(problemOf(error));
       }

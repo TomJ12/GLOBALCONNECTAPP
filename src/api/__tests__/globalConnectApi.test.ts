@@ -120,6 +120,35 @@ describe('GlobalConnectApi', () => {
     await expect(api.getRate('GBP', 'USD')).rejects.toMatchObject({ kind: 'not_found' });
   });
 
+  it('signs out everywhere with the permission for exactly that, drops its token, and reads which phone opened a session', async () => {
+    const { api, calls } = setup({
+      ...signedIn,
+      'POST /step-up': { body: { token: 'g'.repeat(40), expiresInSeconds: 120 } },
+      'POST /account/sign-out-everywhere': { body: { ok: true } },
+      'GET /account/sessions': { body: { items: [{ id: 'a'.repeat(24), current: true, device: 'Phone', phone: 'Work phone', signedInAt: '2026-12-17T10:00:00.000Z', lastActiveAt: '2026-12-17T10:15:00.000Z' }, { id: 'b'.repeat(24), current: false, device: 'Chrome on Windows', signedInAt: '2026-12-17T09:00:00.000Z', lastActiveAt: '2026-12-17T09:15:00.000Z' }] } },
+      'GET /balances': { body: { items: [], truncated: false } },
+    });
+    await api.completeSignIn('c1', '123456', 'totp');
+    expect((await api.selfService.listSessions()).map((item) => item.phone ?? null)).toEqual(['Work phone', null]);
+    // No permission waiting: the request carries none (and the server refuses it).
+    await api.signOutEverywhere();
+    expect(calls.at(-1)?.headers['X-Step-Up-Token']).toBeUndefined();
+    // (That call dropped the token, as a real one would have ended the session. Sign in again for the real thing.)
+    await api.completeSignIn('c1', '123456', 'totp');
+    await api.authorizeAction('account.sign_out_everywhere', {}, '123456');
+    await api.signOutEverywhere();
+    expect(calls.at(-1)).toMatchObject({ url: 'https://api.test/v1/account/sign-out-everywhere', method: 'POST', body: {} });
+    expect(calls.at(-1)?.headers['X-Step-Up-Token']).toBe('g'.repeat(40));
+    await api.listBalances();
+    expect(calls.at(-1)?.headers.Authorization).toBeUndefined();
+    // A permission fetched for a request the person then cancelled can be thrown away.
+    await api.completeSignIn('c1', '123456', 'totp');
+    await api.authorizeAction('account.sign_out_everywhere', {}, '123456');
+    api.deviceKeys.discardAuthorization('account.sign_out_everywhere', {});
+    await api.signOutEverywhere();
+    expect(calls.at(-1)?.headers['X-Step-Up-Token']).toBeUndefined();
+  });
+
   it('times out a request that never answers', async () => {
     const hang = ((_url: string, init: { signal: AbortSignal }) =>
       new Promise((_resolve, reject) => init.signal.addEventListener('abort', () => reject(new Error('aborted'))))) as unknown as typeof fetch;

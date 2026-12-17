@@ -78,6 +78,21 @@ describe('compliance guards', () => {
     expect(offendersOf(/expo-local-authentication|expo-secure-environment/, (file) => ['package.json', 'app.json', 'src/device/nativeDeviceKeyStore.ts'].includes(file))).toEqual([]);
     // The wording by the phone's own name for it comes from one place.
     expect(offendersOf(/Touch ID/, (file) => file.startsWith('src/device/') || file.includes('__tests__'))).toEqual([]);
+    // THE README says the same, and nothing else: the server-tied form is described where it belongs, the
+    // earlier form (an app unlock, a stored secret, a passcode in place of the biometric) is nowhere, no
+    // assurance is given about it, and what is not known is said.
+    const readme = read(path.join(root, 'README.md'));
+    expect(readme).not.toMatch(/quick unlock|unlocks? the app|app[- ]lock|expo-secure-store|deviceCredential|authenticateAsync|passcode (instead|as a fallback)/i);
+    const about = readme.split('\n').filter((line) => /biometr|face id|touch id|fingerprint/i.test(line));
+    expect(about.length).toBeGreaterThan(5);
+    const claims = about.filter((line) => /bank[- ]grade|military[- ]grade|unhackable|unbreakable|guarantee|impossible to|cannot be (stolen|copied|hacked)|\b(more|most|fully|completely|totally) secure\b|safer than/i.test(line));
+    expect(claims).toEqual([]);
+    expect(readme).toContain('### Biometric sign-in on a registered phone (`DEVICE_KEYS`, off by default)');
+    expect(readme).toMatch(/It has never been run on a real phone/);
+    expect(readme).toMatch(/cannot tell a key held in a phone’s secure\s+hardware from one made in software/);
+    // The two native modules are pinned to exact versions (no range): what is built is what was reviewed.
+    const dependencies = JSON.parse(read(path.join(root, 'package.json'))).dependencies as Record<string, string>;
+    for (const name of ['@animo-id/expo-secure-environment', 'expo-local-authentication']) expect(dependencies[name]).toMatch(/^\d+\.\d+\.\d+$/);
     // The iOS usage text is there, and makes no claim.
     const usage = JSON.stringify(JSON.parse(read(path.join(root, 'app.json'))).expo.plugins);
     expect(usage).toContain('faceIDPermission');

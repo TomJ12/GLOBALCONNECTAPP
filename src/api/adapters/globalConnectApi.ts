@@ -221,6 +221,15 @@ export class GlobalConnectApi implements ProviderClient, AuthClient {
       const grant = await this.call(schemas.stepUpGrant, 'POST', '/step-up/device', { body: { challengeId, signature } });
       this.grants.set(this.grantKey(action, payload), grant.token);
     },
+    discardAuthorization: (action, payload) => {
+      this.grants.delete(this.grantKey(action, payload));
+    },
+  };
+  readonly signOutEverywhere = async (): Promise<void> => {
+    await this.call(schemas.ok, 'POST', '/account/sign-out-everywhere', { body: {}, headers: this.stepUpHeader('account.sign_out_everywhere', {}) });
+    // Every session is over, this one included.
+    this.token = null;
+    this.grants.clear();
   };
 
   // --- Notifications and rate alerts (kept by the server) ---------------------------------------

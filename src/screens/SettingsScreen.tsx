@@ -1,9 +1,11 @@
 import { useQueryClient } from '@tanstack/react-query';
 import { useRouter } from 'expo-router';
 import { LogOut } from 'lucide-react-native';
+import { useState } from 'react';
 import { StyleSheet, Switch, View } from 'react-native';
 
 import { getAuthClient, isMockBackend, resetSampleData } from '@/api';
+import { toProviderError } from '@/api/errors';
 import { FORCED_ERRORS, FORCED_ERROR_LABELS, type ForcedError } from '@/api/mockControls';
 import { AppText } from '@/components/AppText';
 import { DetailRow } from '@/components/Bits';
@@ -13,9 +15,12 @@ import { DeviceSignInCard } from '@/components/DeviceSignInCard';
 import { ChipGroup } from '@/components/Controls';
 import { Header } from '@/components/Header';
 import { Screen } from '@/components/Screen';
+import { InlineMessage } from '@/components/StateViews';
 import { APP_NAME } from '@/config/app';
 import { disclosures } from '@/config/disclosures';
+import { forgetEnrolment, readEnrolment } from '@/device/deviceSignIn';
 import { useSingleFlight } from '@/hooks/useSingleFlight';
+import { confirmAction } from '@/lib/confirmAction';
 import { useDevSettings } from '@/state/devSettings';
 import { useSession } from '@/state/session';
 import { showToast } from '@/state/toast';
@@ -140,6 +145,33 @@ export function SettingsScreen() {
     router.replace('/sign-in');
   });
 
+  const [everywhereError, setEverywhereError] = useState<string | null>(null);
+  /** Every session, on every device, and biometric sign-in on every phone. It takes the authenticator code (never a phone's check). */
+  const leaveEverywhere = useSingleFlight(async () => {
+    const everywhere = getAuthClient().signOutEverywhere;
+    if (!everywhere || !session) return;
+    setEverywhereError(null);
+    const confirmed = await confirmAction({
+      title: 'Sign out everywhere?',
+      message: 'You will be signed out on every device, this one included, and signing in with a phone’s own check is turned off on every phone. Your password and authenticator code are not changed.',
+      confirmLabel: 'Sign out everywhere',
+      tone: 'danger',
+      stepUp: { action: 'account.sign_out_everywhere', payload: {} },
+    });
+    if (!confirmed) return;
+    try {
+      await everywhere();
+    } catch (caught) {
+      // Not done: still signed in, here and elsewhere.
+      setEverywhereError(toProviderError(caught).userMessage);
+      return;
+    }
+    // The backend has removed this phone with the rest: its key and its registration go too.
+    if ((await readEnrolment())?.userId === session.user.id) await forgetEnrolment();
+    await signOut();
+    router.replace('/sign-in');
+  });
+
   return (
     <Screen header={<Header title="Profile and settings" leading="close" onLeadingPress={close} />}>
       {session ? (
@@ -149,6 +181,12 @@ export function SettingsScreen() {
           </Card>
           <DeviceSignInCard />
           {getAuthClient().selfService ? <Button variant="secondary" label="Security: password, recovery codes, sessions" onPress={() => router.push('/security')} testID="open-security" /> : null}
+          {getAuthClient().signOutEverywhere ? (
+            <>
+              {everywhereError ? <InlineMessage tone="danger">{everywhereError}</InlineMessage> : null}
+              <Button variant="secondary" label="Sign out everywhere" onPress={leaveEverywhere.run} loading={leaveEverywhere.busy} testID="sign-out-everywhere" />
+            </>
+          ) : null}
           <Button
             variant="danger"
             label="Sign out"

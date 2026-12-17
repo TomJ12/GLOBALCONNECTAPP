@@ -8,22 +8,24 @@ export interface StepUpRequest {
   /**
    * Set on a phone registered for biometric sign-in: the phone's own check (Face ID, a fingerprint) can stand in
    * for the code. `run` resolves `ok: true` ONLY when the backend has given the permission; anything else, and
-   * the code is asked for. `name`: what the phone calls it.
+   * the code is asked for. `name`: what the phone calls it. `stillWanted` (given to `run`) says whether this
+   * request is still the one on screen: if it is not, `run` sends nothing more and keeps no permission.
    */
-  device?: { name: string; run: () => Promise<{ ok: true } | { ok: false; message: string }> };
+  device?: { name: string; run: (stillWanted: () => boolean) => Promise<{ ok: true } | { ok: false; message: string }> };
 }
 
 interface StepUpState {
   current: (StepUpRequest & { id: number; resolve: (authorized: boolean) => void }) | null;
-  settle: (authorized: boolean) => void;
+  /** `id`: settle only if THAT request is still the current one (a result that arrives late settles nothing else). */
+  settle: (authorized: boolean, id?: number) => void;
 }
 
 /** Backs the authenticator-code dialog (see components/Overlays). */
 export const useStepUpStore = create<StepUpState>((set, get) => ({
   current: null,
-  settle: (authorized) => {
+  settle: (authorized, id) => {
     const current = get().current;
-    if (!current) return;
+    if (!current || (id !== undefined && current.id !== id)) return;
     set({ current: null });
     current.resolve(authorized);
   },

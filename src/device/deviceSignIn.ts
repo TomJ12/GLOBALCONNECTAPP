@@ -10,7 +10,11 @@
  *  - Before the phone signs a step-up it CHECKS the question: that it names the action and the exact payload
  *    (the amount and the payee) the app is about to send. A question for anything else is not signed.
  *  - Turning it on takes the authenticator CODE (never another phone's signature), and the new key signs its own
- *    registration.
+ *    registration. So do removing ANOTHER phone and "sign out everywhere": a phone answers only for itself.
+ *  - The phone's key is NOT thrown away because the backend said no once. A refusal can mean a question that ran
+ *    out while the prompt was up, or somebody else's wrong answers having locked this phone's biometric path
+ *    for a while. The registration is forgotten only when the backend's own list of the person's phones (read
+ *    in a signed-in session) no longer has this phone, or when the phone itself says the key is gone.
  *
  * What is kept on the phone: which registered phone this is (an id the server gave it) and the name of its key.
  * Neither is a secret; the key itself is in the phone's secure hardware and nowhere else.
@@ -85,10 +89,46 @@ const fallback = (problem: Exclude<DeviceOutcome, { ok: true }>['problem'], name
       ? `You cancelled ${name}.`
       : problem === 'no_longer_set_up'
         ? `Signing in with ${name} is no longer set up on this phone. You can turn it on again in Settings.`
-        : `${name} did not confirm it was you.`,
+        : problem === 'refused'
+          ? `That did not work with ${name} this time.`
+          : `${name} did not confirm it was you.`,
 });
 
-/** What went wrong with the key or the backend, as an outcome that is never a success. A registration the backend no longer accepts is forgotten. */
+/**
+ * Checks this phone's registration against the backend's list of the person's phones (so: only in a signed-in
+ * session). If the list is read and this phone is NOT on it, the registration is forgotten and its key deleted.
+ * If the list cannot be read, or the registration is somebody else's, nothing is touched. Returns whether this
+ * phone is (still, as far as is known) registered. `known`: the list, if the caller has just read it.
+ */
+export async function reconcileEnrolment(known?: RegisteredDevice[]): Promise<boolean> {
+  const enrolment = await readEnrolment();
+  if (!enrolment) return false;
+  const session = useSession.getState().session;
+  if (!session || session.user.id !== enrolment.userId) return true;
+  let items = known;
+  if (!items) {
+    try {
+      items = (await getAuthClient().deviceKeys?.list())?.items;
+    } catch {
+      return true;
+    }
+  }
+  if (!items) return true;
+  if (items.some((device) => device.id === enrolment.deviceId)) return true;
+  await forgetEnrolment();
+  return false;
+}
+
+/** A question is not answered when the prompt took so long that it has (or is about to have) run out: the phone is asked again instead. */
+const EXPIRY_MARGIN_MS = 2000;
+const ranOut = (askedAt: number, expiresInSeconds: number): boolean => Date.now() - askedAt >= expiresInSeconds * 1000 - EXPIRY_MARGIN_MS;
+
+/**
+ * What went wrong with the key or the backend, as an outcome that is never a success. The key is deleted only
+ * when the PHONE says it is gone (its biometrics changed). A refusal by the backend deletes nothing by itself:
+ * in a signed-in session the backend's list is asked whether this phone is still registered (`reconcileEnrolment`);
+ * signed out, the registration is simply kept and the password and code are used this time.
+ */
 async function outcomeOf(error: unknown, name: string): Promise<DeviceOutcome> {
   if (error instanceof DeviceKeyError) {
     if (error.problem === 'invalidated') {
@@ -97,12 +137,7 @@ async function outcomeOf(error: unknown, name: string): Promise<DeviceOutcome> {
     }
     return fallback(error.problem, name);
   }
-  const providerError = toProviderError(error);
-  if (providerError.reason === 'device_invalid') {
-    // The backend does not know this phone any more (it was removed, or every phone was, by a reset).
-    await forgetEnrolment();
-    return fallback('no_longer_set_up', name);
-  }
+  if (toProviderError(error).reason === 'device_invalid' && useSession.getState().session && !(await reconcileEnrolment())) return fallback('no_longer_set_up', name);
   return fallback('refused', name);
 }
 
@@ -116,38 +151,66 @@ export async function signInWithDevice(): Promise<DeviceOutcome & { result?: Sig
   if (!status.offered || !status.enrolment || !client) return fallback('unavailable', status.name);
   const { deviceId, keyId } = status.enrolment;
   try {
-    const question = await client.signInChallenge(deviceId);
-    if (!isSignInQuestion(question.message, deviceId)) return fallback('refused', status.name);
-    const signature = await getDeviceKeyStore().sign(keyId, question.message, 'Sign in to Global Connect');
-    return { ok: true, result: await client.completeSignIn(question.challengeId, signature) };
+    // (Twice at most: a question that ran out while the prompt was up is not sent; the phone is asked again.)
+    for (let round = 0; round < 2; round += 1) {
+      const askedAt = Date.now();
+      const question = await client.signInChallenge(deviceId);
+      if (!isSignInQuestion(question.message, deviceId)) return fallback('refused', status.name);
+      const signature = await getDeviceKeyStore().sign(keyId, question.message, 'Sign in to Global Connect');
+      if (ranOut(askedAt, question.expiresInSeconds)) continue;
+      return { ok: true, result: await client.completeSignIn(question.challengeId, signature) };
+    }
+    return fallback('refused', status.name);
   } catch (error) {
     return outcomeOf(error, status.name);
   }
 }
 
-/** Whether this phone may answer for this action instead of a code, for the person signed in. Never for registering a phone. */
-export async function deviceStepUpFor(action: StepUpAction): Promise<{ name: string; enrolment: LocalEnrolment } | null> {
+/** What takes the authenticator code whatever phone is asking: a phone cannot vouch for a new phone, or sign everything out. */
+const CODE_ONLY: readonly StepUpAction[] = ['device.enrol', 'account.sign_out_everywhere'];
+
+/**
+ * Whether this phone may answer for this action instead of a code, for the person signed in. Never for registering
+ * a phone or signing out everywhere; and for removing a phone, only when the phone to remove is this one.
+ */
+export async function deviceStepUpFor(action: StepUpAction, payload?: unknown): Promise<{ name: string; enrolment: LocalEnrolment } | null> {
   const session = useSession.getState().session;
-  if (!session || action === 'device.enrol') return null;
+  if (!session || CODE_ONLY.includes(action)) return null;
   const status = await deviceSignInStatus(session.capabilities.deviceKeys === true);
   if (!status.offered || !status.enrolment || status.enrolment.userId !== session.user.id) return null;
+  if (action === 'device.remove' && (payload as { deviceId?: unknown } | null | undefined)?.deviceId !== status.enrolment.deviceId) return null;
   return { name: status.name, enrolment: status.enrolment };
 }
 
 /**
  * The phone's signature in place of an authenticator code, for exactly this action and payload. The question is
  * checked before it is signed. Anything but `ok: true` means NO permission was obtained: ask for a code.
+ *
+ * `stillWanted`: whether the request this was started for is still the one on screen. If the person cancelled
+ * while the prompt was up, the signature is not sent; and if they cancelled while it was being sent, the
+ * permission that came back is thrown away. Either way the answer is not a success.
  */
-export async function stepUpWithDevice(action: StepUpAction, payload: unknown, enrolment: LocalEnrolment, name: string, prompt: string): Promise<DeviceOutcome> {
+export async function stepUpWithDevice(action: StepUpAction, payload: unknown, enrolment: LocalEnrolment, name: string, prompt: string, stillWanted: () => boolean = () => true): Promise<DeviceOutcome> {
   const client = getAuthClient().deviceKeys;
   if (!client) return fallback('unavailable', name);
   try {
-    const question = await client.stepUpChallenge(action, payload, enrolment.deviceId);
-    // Not what the app means to authorise: it is not signed.
-    if (!isStepUpQuestion(question.message, enrolment.deviceId, action, payload)) return fallback('refused', name);
-    const signature = await getDeviceKeyStore().sign(enrolment.keyId, question.message, prompt);
-    await client.authorizeAction(action, payload, question.challengeId, signature);
-    return { ok: true };
+    for (let round = 0; round < 2; round += 1) {
+      const askedAt = Date.now();
+      const question = await client.stepUpChallenge(action, payload, enrolment.deviceId);
+      // Not what the app means to authorise: it is not signed.
+      if (!isStepUpQuestion(question.message, enrolment.deviceId, action, payload)) return fallback('refused', name);
+      const signature = await getDeviceKeyStore().sign(enrolment.keyId, question.message, prompt);
+      if (!stillWanted()) return fallback('cancelled', name);
+      // (A question that ran out while the prompt was up is not sent; the phone is asked again, once.)
+      if (ranOut(askedAt, question.expiresInSeconds)) continue;
+      await client.authorizeAction(action, payload, question.challengeId, signature);
+      if (!stillWanted()) {
+        client.discardAuthorization(action, payload);
+        return fallback('cancelled', name);
+      }
+      return { ok: true };
+    }
+    return fallback('refused', name);
   } catch (error) {
     return outcomeOf(error, name);
   }
