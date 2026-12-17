@@ -485,3 +485,27 @@ test('EVERY PHONE IS REMOVED when the password is reset, when the authenticator 
   assert.equal(h.outbox.sent.length, mails);
   assert.equal((await audit('system.client.devices_removed')).length, 2);
 });
+
+test('A RESET REMOVES THE PHONES BEFORE IT ENDS THE SESSIONS: a phone that signs in at the very moment the sessions are being ended is refused, so no session outlives the reset', async () => {
+  h = await harness();
+  const amira = await signedIn(AMIRA);
+  const phone = testPhone();
+  const deviceId = await enrolled(h, amira.token, amira.secret, phone);
+  await h.call('POST', '/v1/auth/password-reset/request', { body: { email: AMIRA } });
+  await h.auth.settle();
+  const link = /\/reset#code=([A-Z2-7-]+)/.exec([...h.outbox.sent].reverse().find((item) => item.to === AMIRA && /\/reset#code=/.test(item.text))?.text ?? '')?.[1] as string;
+  // The phone has its question already, and answers just AFTER the reset has ended every session.
+  const asked = (await signInChallenge(h, deviceId)).json;
+  const table = h.stores.auth.sessions;
+  const deleteWhere = table.deleteWhere.bind(table);
+  let late: Awaited<ReturnType<typeof signInAnswer>> | null = null;
+  table.deleteWhere = (async (...args: Parameters<typeof deleteWhere>) => {
+    await deleteWhere(...args);
+    if (!late) late = await signInAnswer(h, asked.challengeId, phone.sign(asked.message));
+  }) as typeof deleteWhere;
+  assert.equal((await h.call('POST', '/v1/auth/password-reset/complete', { body: { resetCode: link, code: h.freshCode(amira.secret), method: 'totp', password: 'a brand new long password 2' } })).status, 200);
+  table.deleteWhere = deleteWhere;
+  assert.ok(late, 'the phone answered while the reset was ending the sessions');
+  assertRefused(late as { status: number; json: unknown }, 'the phones had already gone');
+  assert.equal(await sessionsOf('usr_amira'), 0, 'no session outlives the reset');
+});

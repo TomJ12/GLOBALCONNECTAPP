@@ -71,11 +71,11 @@ test('capabilities: the second provider has no forwards or approvals, and the se
   h = await harness();
   const amira = await signedIn(AMIRA);
   const ben = await signedIn(BEN);
-  assert.deepEqual(amira.session.capabilities, { forwardContracts: true, paymentApprovals: true });
+  assert.deepEqual(amira.session.capabilities, { forwardContracts: true, paymentApprovals: true, deviceKeys: false });
   // Approvals are the server's own: every company with a rule of 1 or more has them, whatever its provider can do.
-  assert.deepEqual(ben.session.capabilities, { forwardContracts: false, paymentApprovals: true });
+  assert.deepEqual(ben.session.capabilities, { forwardContracts: false, paymentApprovals: true, deviceKeys: false });
   await h.policy('co_castlebrook', 0);
-  assert.deepEqual((await h.login(BEN, ben.secret)).json.session.capabilities, { forwardContracts: false, paymentApprovals: false });
+  assert.deepEqual((await h.login(BEN, ben.secret)).json.session.capabilities, { forwardContracts: false, paymentApprovals: false, deviceKeys: false });
   assert.deepEqual(amira.session.stepUpActions, ['payment.create', 'payment.approve', 'payment.reject', 'payment.cancel', 'beneficiary.create']);
 
   const forward = { kind: 'forward', sellCurrency: 'GBP', buyCurrency: 'USD', fixedSide: 'sell', amount: '1000.00', settlementDate: '2027-03-01' };

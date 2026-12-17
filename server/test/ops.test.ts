@@ -4,6 +4,7 @@ import { afterEach, test } from 'node:test';
 import { assertAnotherAdmin, assertStaffRemovalAllowed, CONFIRM_TTL_MS, OpsError } from '../src/ops/console';
 import { StoreConflict, type OpsRole } from '../src/store/types';
 import { loadConfig, opsModeLine } from '../src/config';
+import { enrolled, phoneSignIn, testPhone } from './support/phone';
 import { ADMIN_TOKEN, AMIRA, BEN, DANA, harness as baseHarness, PASSWORD, TEST_DATA_KEY, type Harness, confirmed, confirmTokenOf, OPS_PASSWORD } from './helpers';
 
 /**
@@ -347,6 +348,7 @@ test('ops: every action needs its confirmation (bound to session, action and pay
   const toCancel = SINGLE ? await leftover('req_left_cancel', admin, 'client.membership.set', { id: 'usr_dana', companyId: 'co_castlebrook', role: 'creator' }, 'Change a role') : location(await admin.act('/ops/users/usr_dana/memberships', { companyId: 'co_castlebrook', role: 'creator' }));
   assert.ok(toApprove && toReject && toCancel);
   const askedForPassword: string[] = [];
+  assert.equal(await h.stores.devices.add({ id: 'dev_everyActionTest000000000', userId: 'usr_ben', publicKey: 'A'.repeat(44), name: 'Ben’s phone', platform: 'ios', createdAt: h.clock.now, lastUsedAt: null }, 3), 'added');
 
   // (Finishing or closing an interrupted request needs one that was interrupted: those two have their own test.)
   const actions = h.opsRoutes.filter((route) => route.method === 'POST' && !/^\/ops\/(login|logout|activate|forgot|reset)/.test(route.url) && !/\/(resume|abandon)$/.test(route.url) && !/authenticator-resets/.test(route.url));
@@ -363,6 +365,8 @@ test('ops: every action needs its confirmation (bound to session, action and pay
     ...(route === '/ops/companies/:id' ? { provider: 'provider-b', providerAccountId: 'S00003' } : { provider: 'provider-a', providerAccountId: 'sample-account-0002', providerContactId: 'sample-contact-0002' }),
     company1: 'co_northfield',
     role1: 'creator',
+    // A phone of Ben's, registered for biometric sign-in (put there below), for the route that removes one.
+    deviceId: 'dev_everyActionTest000000000',
     // Ben is attached to Northfield (he is not in it) and removed from Castlebrook (he is).
     companyId: route.endsWith('/remove') ? 'co_castlebrook' : 'co_northfield',
     role: route.startsWith('/ops/staff') ? 'ops' : 'approver',
@@ -472,7 +476,7 @@ test('ops: every action needs its confirmation (bound to session, action and pay
     assert.deepEqual(askedForPassword.sort(), [
       '/ops/approvals/:id/approve', '/ops/companies', '/ops/companies/:id', '/ops/companies/:id/approvals', '/ops/companies/:id/reactivate',
       '/ops/staff', '/ops/staff/:id/activation-link', '/ops/staff/:id/disable', '/ops/staff/:id/enable', '/ops/staff/:id/reset-authenticator', '/ops/staff/:id/role', '/ops/staff/:id/unlock',
-      '/ops/users', '/ops/users/:id/activation-link', '/ops/users/:id/enable', '/ops/users/:id/memberships', '/ops/users/:id/memberships/remove', '/ops/users/:id/reset-authenticator',
+      '/ops/users', '/ops/users/:id/activation-link', '/ops/users/:id/devices/remove', '/ops/users/:id/enable', '/ops/users/:id/memberships', '/ops/users/:id/memberships/remove', '/ops/users/:id/reset-authenticator',
     ]);
     assert.deepEqual((await h.stores.ops.approvals.list()).map((item) => item.id).sort(), ['req_left_approve', 'req_left_cancel', 'req_left_reject']);
   }
@@ -3292,4 +3296,69 @@ singlePerson('single-person mode, an interrupted request (the L3 and N10 cases w
   assert.deepEqual((await audit('ops.approval.abandon')).filter((entry) => entry.detail.request === 'req_two').map((entry) => [entry.actor.label, entry.detail.note]), [[olu.email, 'closed while being carried out; it may be partly done']]);
   // Closing undoes nothing, and says so: the person it made is still there.
   assert.equal(await people('second.person@northfield.example'), 1);
+});
+
+test('phones registered for biometric sign-in: staff see their names (never a key), one member of staff can remove one with their password (the client and oversight are told, the removal and its record are one transaction), and "revoke all sessions" and disabling remove every phone', async () => {
+  h = await harness({ deviceKeys: true, opsOversightEmails: ['director@oversight.example'] });
+  const amira = await h.activate(AMIRA);
+  const token = (await h.login(AMIRA, amira.secret)).json.token as string;
+  const [lost, kept] = [testPhone(), testPhone()];
+  const lostId = await enrolled(h, token, amira.secret, lost, 'Lost phone');
+  const keptId = await enrolled(h, token, amira.secret, kept, 'Desk phone');
+  const admin = await staff();
+  const olu = await staff('olu@globalconnect.example', 'ops');
+  const phones = async () => (await h.stores.devices.listFor('usr_amira')).map((item) => item.name);
+
+  const page = (await olu.browser.get('/ops/users/usr_amira')).body;
+  assert.match(page, /<h2>Phones with biometric sign-in<\/h2>[^]*<td>Lost phone<\/td><td>iPhone<\/td>[^]*<td>Desk phone<\/td>/);
+  assert.ok(![lost.publicKey, kept.publicKey].some((key) => page.includes(key)), 'no key is ever on a console page');
+  // Removing one: the confirmation says which and asks for the staff member's password. A wrong password removes nothing.
+  const confirm = await olu.browser.post('/ops/users/usr_amira/devices/remove', { deviceId: lostId });
+  assert.match(confirm.body, /Turn off biometric sign-in on the phone “Lost phone” of client Amira Shah/);
+  assert.match(confirm.body, /name="password"/);
+  assert.equal((await olu.browser.post('/ops/users/usr_amira/devices/remove', { deviceId: lostId, _confirm: confirmTokenOf(confirm.body) as string, password: 'not the password' })).status, 400);
+  assert.deepEqual(await phones(), ['Lost phone', 'Desk phone']);
+  // If its record cannot be written, it is not removed (one transaction).
+  const log = h.stores.audit as unknown as { appendNow(entry: { action: string; outcome: string }): void };
+  const appendNow = log.appendNow.bind(log);
+  log.appendNow = (entry) => {
+    if (entry.action === 'ops.client.device.remove' && entry.outcome === 'success') throw new Error('the audit log could not be written');
+    appendNow(entry);
+  };
+  assert.equal((await olu.act('/ops/users/usr_amira/devices/remove', { deviceId: lostId })).status, 500);
+  assert.deepEqual(await phones(), ['Lost phone', 'Desk phone']);
+  log.appendNow = appendNow;
+  // Removed: by an `ops` user alone, in either mode (it takes access away).
+  const mails = h.outbox.sent.length;
+  assert.equal((await olu.act('/ops/users/usr_amira/devices/remove', { deviceId: lostId })).status, 303);
+  assert.deepEqual(await phones(), ['Desk phone']);
+  assert.equal((await phoneSignIn(h, lostId, lost)).json.error.reason, 'device_invalid');
+  assert.equal((await phoneSignIn(h, keptId, kept)).status, 200);
+  assert.deepEqual((await audit('ops.client.device.remove')).filter((entry) => entry.outcome === 'success').map((entry) => [entry.actor.label, entry.target?.label, entry.detail.name]), [[olu.email, AMIRA, 'Lost phone']]);
+  await h.mail.pump();
+  const sent = h.outbox.sent.slice(mails);
+  assert.match(sent.find((message) => message.to === AMIRA)?.text ?? '', /Biometric sign-in was turned off for a phone: Lost phone\./);
+  assert.match(sent.find((message) => message.to === 'director@oversight.example')?.text ?? '', /What: Turn off biometric sign-in on the phone “Lost phone” of client Amira Shah/);
+  assert.equal((await olu.act('/ops/users/usr_amira/devices/remove', { deviceId: lostId })).status, 409, 'already gone');
+
+  // "REVOKE ALL SESSIONS" signs the person out everywhere AND turns biometric sign-in off on every phone.
+  assert.ok((await h.stores.auth.sessions.count({ userId: 'usr_amira' })) > 0);
+  assert.equal((await admin.act('/ops/users/usr_amira/revoke-sessions')).status, 303);
+  assert.deepEqual([await phones(), await h.stores.auth.sessions.count({ userId: 'usr_amira' })], [[], 0]);
+  assert.equal((await phoneSignIn(h, keptId, kept)).json.error.reason, 'device_invalid');
+  assert.deepEqual((await audit('system.client.devices_removed')).map((entry) => [entry.detail.why, entry.detail.devices]), [['revoked by ops', '1']]);
+  assert.match(h.outbox.sent.filter((message) => message.to === AMIRA).at(-1)?.text ?? '', /Biometric sign-in was turned off on every phone/);
+  // DISABLING the person does the same.
+  const again = (await h.login(AMIRA, amira.secret)).json.token as string;
+  const third = testPhone();
+  const thirdId = await enrolled(h, again, amira.secret, third, 'Third phone');
+  assert.equal((await admin.act('/ops/users/usr_amira/disable')).status, 303);
+  assert.deepEqual(await phones(), []);
+  assert.equal((await phoneSignIn(h, thirdId, third)).json.error.reason, 'device_invalid');
+  assert.deepEqual((await audit('system.client.devices_removed')).map((entry) => entry.detail.why), ['user disabled', 'revoked by ops']);
+  // With the feature off and no phones, the card is not on the page at all.
+  await h.close();
+  h = await harness();
+  const plain = await staff();
+  assert.doesNotMatch((await plain.browser.get('/ops/users/usr_amira')).body, /Phones with biometric sign-in/);
 });

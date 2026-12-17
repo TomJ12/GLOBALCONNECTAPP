@@ -1985,7 +1985,7 @@ ${
           aim(clientParty(user));
           const device = (await stores.devices.listFor(user.id)).find((item) => item.id === text(input, 'deviceId'));
           if (!device) throw new OpsError('That phone is no longer registered for this person.', 409, 'not_found');
-          return { params: { id: user.id, deviceId: device.id, name: device.name }, summary: `Turn off biometric sign-in on the phone “${device.name}” of client ${user.name} <${user.email}>`, warnings: ['That phone will need the password and an authenticator code to sign in. Their other phones, their password and their authenticator are not changed. They are told by email.'] };
+          return { params: { id: user.id, deviceId: device.id, name: device.name }, summary: `Turn off biometric sign-in on the phone “${device.name}” of client ${user.name} <${user.email}>`, warnings: ['That phone will need the password and the authenticator app to sign in. Their other phones, their password and their authenticator are not changed. They are told by email.'] };
         },
         async apply(params, { record }) {
           const user = await clientOf(params.id);
