@@ -46,8 +46,8 @@ const NOT_YOU = `If this was not you, tell Global Connect at once: ${MAIL_CONTAC
 
 /** What each security notice says. One or two plain sentences; never a link, a code, an amount or an address. */
 export const SECURITY_NOTICES = {
-  password_changed: () => ['The password of your account was changed. Every other signed-in session was signed out.'],
-  password_reset: () => ['The password of your account was reset using an emailed link and a code from your authenticator. Every signed-in session was signed out.'],
+  password_changed: () => ['The password of your account was changed. Every other signed-in session was signed out, and biometric sign-in was turned off on every phone it was set up on.'],
+  password_reset: () => ['The password of your account was reset using an emailed link and a code from your authenticator. Every signed-in session was signed out, and biometric sign-in was turned off on every phone it was set up on.'],
   recovery_codes_regenerated: () => ['New recovery codes were made for your account. The old ones no longer work.'],
   new_network_sign_in: () => ['Your account was signed in to from a network it had not been used from before.'],
   account_locked: () => ['Too many wrong passwords or codes were entered for your account, so sign-in is locked for a while. If it was you, wait and try again; nothing else is needed.'],
@@ -57,7 +57,7 @@ export const SECURITY_NOTICES = {
     'Global Connect staff have approved a reset of the authenticator on your account.',
     // In the email the time is worked out when the email is SENT (the delay runs from then); in the app it is the earliest it could be.
     `It has NOT happened yet. It will not happen before ${data.delayMs !== undefined ? afterSend(data.delayMs) : utc(data.until ?? 0)}. After that your current password, authenticator and recovery codes will stop working and a new activation link will be emailed to this address.`,
-    'If you did not ask for this: sign in now with your current password and authenticator code (that cancels the reset), and tell Global Connect.',
+    'If you did not ask for this: sign in now, with your current password and authenticator code or on a phone you have turned biometric sign-in on for (either cancels the reset), and tell Global Connect.',
   ],
   authenticator_reset_cancelled: () => ['The reset of the authenticator on your account was cancelled. Nothing was changed: your password, authenticator and recovery codes work as before.'],
   authenticator_reset_completed: () => ['The authenticator on your account has been reset. Your earlier password, authenticator and recovery codes no longer work. A separate email carries a new activation link.'],
@@ -72,6 +72,7 @@ export const SECURITY_NOTICES = {
   // Biometric sign-in on a phone. `about`: the name its owner gave the phone (typed text, made plain). No identifier of the phone or its key.
   device_added: (data: { about?: string }) => [`Biometric sign-in was turned on for a new phone: ${typed(data.about, 80)}.`, 'If this was not you, sign in with your password, remove the phone under Settings, and tell Global Connect at once.'],
   device_removed: (data: { about?: string }) => [`Biometric sign-in was turned off for a phone: ${typed(data.about, 80)}. That phone now needs your password and a code from your authenticator app to sign in.`],
+  signed_out_everywhere: () => ['Your account was signed out everywhere from its own settings: every signed-in session was ended, and biometric sign-in was turned off on every phone it was set up on.'],
   devices_removed: (data: { about?: string }) => [`Biometric sign-in was turned off on every phone it was set up on (${typed(data.about, 80)}). To use it again, sign in with your password and a code from your authenticator app and turn it on in Settings.`],
   // To the person themselves, when staff give, change or take away their access to a company.
   own_company_access: (data: { about?: string }) => [`Global Connect staff changed your access to a company: ${typed(data.about, 300)}.`, 'If you did not expect this, tell Global Connect at once.'],

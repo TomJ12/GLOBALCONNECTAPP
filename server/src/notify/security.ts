@@ -31,6 +31,7 @@ const WINDOW_MS: Record<SecurityNotice, number> = {
   device_added: 0,
   device_removed: 0,
   devices_removed: 60_000,
+  signed_out_everywhere: 60_000,
   company_role_changed: 60_000,
   company_person_enabled: 60_000,
   own_company_access: 60_000,

@@ -312,7 +312,22 @@ export function otpauthUri(issuer: string, account: string, secretBase32: string
 // bytes), base64url. A signature is ECDSA with SHA-256 over the UTF-8 bytes of the message, as the raw r and s
 // (64 bytes), base64url.
 
-const fromBase64Url = (text: string): Buffer | null => (/^[A-Za-z0-9_-]+$/.test(text) ? Buffer.from(text, 'base64url') : null);
+/**
+ * The bytes, or null unless the text is THE base64url spelling of them: no padding, no stray characters, and no
+ * spare bits set in the last character. One value has one spelling, so the same key cannot be registered twice
+ * under two spellings, and a signature cannot be re-spelt.
+ */
+function fromBase64Url(text: string): Buffer | null {
+  if (typeof text !== 'string' || !/^[A-Za-z0-9_-]+$/.test(text)) return null;
+  const bytes = Buffer.from(text, 'base64url');
+  return bytes.toString('base64url') === text ? bytes : null;
+}
+
+/** How a registered phone is named in the audit log and to staff: by a reference that says which phone it is in the record, and is not its id. */
+export const deviceRef = (deviceId: string): string => sha256(`device-ref:${deviceId}`).slice(0, 16);
+
+/** Half the order of the P-256 group. A signature (r, s) and (r, n - s) are both valid; only the one with s at most this is accepted. */
+const P256_HALF_ORDER = BigInt('0x7FFFFFFF800000007FFFFFFFFFFFFFFFDE737D56D38BCF4279DCE5617E3192A8');
 
 /** The key as Node understands it, or null if it is not a point on the curve in compressed form. */
 function p256PublicKey(publicKey: string): KeyObject | null {
@@ -332,6 +347,9 @@ export function verifyP256(publicKey: string, message: string, signature: string
   const key = p256PublicKey(publicKey);
   const raw = typeof signature === 'string' ? fromBase64Url(signature) : null;
   if (!key || !raw || raw.length !== 64) return false;
+  // "Low-S" only: of the two signatures that are valid for a message, exactly one is accepted. (The app normalises
+  // what the phone's hardware returns before it sends it: src/device/lowS.ts.)
+  if (BigInt(`0x${raw.subarray(32).toString('hex')}`) > P256_HALF_ORDER) return false;
   try {
     return verifySignature('sha256', Buffer.from(message, 'utf8'), { key, dsaEncoding: 'ieee-p1363' }, raw);
   } catch {

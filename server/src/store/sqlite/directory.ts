@@ -112,6 +112,10 @@ export class SqlDirectory implements Directory {
     this.accounts.write(user);
   }
   async updateUser(id: string, change: (user: UserRecord) => UserRecord | null, audit?: AuditWith<UserRecord>): Promise<UserRecord | null> {
+    return this.updateUserNow(id, change, audit);
+  }
+  /** `updateUser`, for a caller that is already inside a transaction and has more to write in it (store/sqlite/devices.ts). */
+  updateUserNow(id: string, change: (user: UserRecord) => UserRecord | null, audit?: AuditWith<UserRecord>): UserRecord | null {
     // Read, decide and write under one write lock.
     return this.db.tx(() => {
       const current = this.accounts.read(this.accounts.byId(id));

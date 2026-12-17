@@ -76,7 +76,7 @@ test('capabilities: the second provider has no forwards or approvals, and the se
   assert.deepEqual(ben.session.capabilities, { forwardContracts: false, paymentApprovals: true, deviceKeys: false });
   await h.policy('co_castlebrook', 0);
   assert.deepEqual((await h.login(BEN, ben.secret)).json.session.capabilities, { forwardContracts: false, paymentApprovals: false, deviceKeys: false });
-  assert.deepEqual(amira.session.stepUpActions, ['payment.create', 'payment.approve', 'payment.reject', 'payment.cancel', 'beneficiary.create']);
+  assert.deepEqual(amira.session.stepUpActions, ['payment.create', 'payment.approve', 'payment.reject', 'payment.cancel', 'beneficiary.create', 'account.sign_out_everywhere']);
 
   const forward = { kind: 'forward', sellCurrency: 'GBP', buyCurrency: 'USD', fixedSide: 'sell', amount: '1000.00', settlementDate: '2027-03-01' };
   assert.equal((await h.call('POST', '/v1/quotes', { token: amira.token, body: forward })).status, 200);

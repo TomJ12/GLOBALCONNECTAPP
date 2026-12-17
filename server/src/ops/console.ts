@@ -42,7 +42,7 @@ import type { UserRole } from '@/api/types';
 
 import { reasonOf, type AuthService } from '../auth/service';
 import type { Config } from '../config';
-import { randomToken, safeEqual, sha256 } from '../crypto';
+import { deviceRef, randomToken, safeEqual, sha256 } from '../crypto';
 import { ApiError } from '../errors';
 import { maskEmail } from '../mailer';
 import { MAIL_MAX_ATTEMPTS, type MailQueue } from '../mail/queue';
@@ -895,10 +895,9 @@ export async function registerOps(app: FastifyInstance, deps: OpsDeps): Promise<
       };
       /** Ends a client's sessions and records that it happened. */
       const revokeClientSessions = async (actor: OpsUserRecord, user: UserRecord, source: string, why: string, everywhere = false): Promise<number> => {
-        // "Signed out everywhere" (and a disabled account) also turns biometric sign-in off on every phone: the phones
-        // go BEFORE the sessions, so a phone signing in at this moment is refused or has its session ended here.
-        if (everywhere) await auth.removeDevices(user, why, source);
-        const total = await auth.revokeAllSessions(user.id);
+        // "Signed out everywhere" also turns biometric sign-in off on every phone, in the transaction that ends the
+        // sessions: a phone signing in at this moment is refused or has its session ended here.
+        const total = everywhere ? await auth.signOutEverywhere(user, why, source) : await auth.revokeAllSessions(user.id);
         await append(opsParty(actor), 'client.session_revoked', 'success', clientParty(user), source, { sessions: String(total), why });
         return total;
       };
@@ -1903,8 +1902,8 @@ ${
                     phones.length === 0
                       ? h`<p class="muted">None. The person turns this on themselves, in the app, with their authenticator code.</p>`
                       : h`<table><tr><th>Name</th><th>Platform</th><th>Added</th><th>Last used</th><th></th></tr>${phones.map(
-                          (phone) => h`<tr><td>${phone.name}</td><td>${phone.platform === 'ios' ? 'iPhone' : 'Android'}</td><td>${when(phone.createdAt)}</td><td>${when(phone.lastUsedAt)}</td><td>${form(ctx, `${base}/devices/remove`, h`<input type="hidden" name="deviceId" value="${phone.id}">`, 'Remove', { danger: true })}</td></tr>`,
-                        )}</table><p class="muted">Removing a phone turns biometric sign-in off on it. “Revoke all sessions”, disabling the person and an authenticator reset remove every phone.</p>`
+                          (phone) => h`<tr><td>${phone.name}</td><td>${phone.platform === 'ios' ? 'iPhone' : 'Android'}</td><td>${when(phone.createdAt)}</td><td>${when(phone.lastUsedAt)}</td><td>${form(ctx, `${base}/devices/remove`, h`<input type="hidden" name="phone" value="${deviceRef(phone.id)}">`, 'Remove', { danger: true })}</td></tr>`,
+                        )}</table><p class="muted">Removing a phone turns biometric sign-in off on it and ends the sessions it opened. “Revoke all sessions”, disabling the person and an authenticator reset remove every phone.${config.deviceKeys ? '' : ' Biometric sign-in is switched off on this server (DEVICE_KEYS): these phones cannot be used, and can still be removed here.'}</p>`
                   }</div>`
                 : ''
             }
@@ -1983,16 +1982,20 @@ ${
         async prepare({ form: input, params, aim }) {
           const user = await clientOf(params.id);
           aim(clientParty(user));
-          const device = (await stores.devices.listFor(user.id)).find((item) => item.id === text(input, 'deviceId'));
+          // The page names a phone by a reference, never by its id (which is what a phone presents to be asked a question).
+          const device = (await stores.devices.listFor(user.id)).find((item) => deviceRef(item.id) === text(input, 'phone'));
           if (!device) throw new OpsError('That phone is no longer registered for this person.', 409, 'not_found');
-          return { params: { id: user.id, deviceId: device.id, name: device.name }, summary: `Turn off biometric sign-in on the phone “${device.name}” of client ${user.name} <${user.email}>`, warnings: ['That phone will need the password and the authenticator app to sign in. Their other phones, their password and their authenticator are not changed. They are told by email.'] };
+          return { params: { id: user.id, phone: deviceRef(device.id), name: device.name }, summary: `Turn off biometric sign-in on the phone “${device.name}” of client ${user.name} <${user.email}>`, warnings: ['That phone is signed out and will need the password and the authenticator app to sign in. Their other phones, their password and their authenticator are not changed. They are told by email.'] };
         },
         async apply(params, { record }) {
           const user = await clientOf(params.id);
-          const removed = await stores.devices.remove(params.deviceId ?? '', user.id, record(clientParty(user), { device: params.deviceId ?? '', name: params.name ?? '' }));
+          const device = (await stores.devices.listFor(user.id)).find((item) => deviceRef(item.id) === params.phone);
+          // The phone, the questions put to it, the permissions it gave and the sessions it opened: one transaction, with its record.
+          const removed = device ? await stores.devices.remove(device.id, user.id, record(clientParty(user), { device: params.phone ?? '', name: params.name ?? '' })) : null;
           if (!removed) throw new OpsError('That phone is no longer registered for this person.', 409, 'not_found');
+          await auth.forgetDevice(removed.id);
           await notices.send({ id: user.id, email: user.email, name: user.name }, 'client', 'device_removed', { about: removed.name });
-          return { target: clientParty(user), detail: { device: removed.id, name: removed.name }, redirect: `/ops/users/${user.id}?done=saved` };
+          return { target: clientParty(user), detail: { device: deviceRef(removed.id), name: removed.name }, redirect: `/ops/users/${user.id}?done=saved` };
         },
       });
       const linkable = async (id: string | undefined): Promise<UserRecord> => {
@@ -2109,9 +2112,11 @@ ${
       simple('revoke-sessions', 'client.revoke_sessions', 'revoked', { verb: 'Revoke all sessions of', consequence: (sessions) => `Ends their ${sessions}. They are signed out everywhere and can sign in again.` }, async (user, { requester, source }) => ({ sessions: String(await revokeClientSessions(requester, user, source, 'revoked by ops', true)) }));
       simple('disable', 'client.disable', 'disabled', { verb: 'Disable', danger: true, consequence: (sessions) => `They cannot sign in until re-enabled${TWO}. Ends their ${sessions} and cancels any unused activation link.` }, async (user, { requester, source, record }) => {
         // On record in the transaction that disables the person; what follows only clears up after it.
-        await stores.directory.updateUser(user.id, (current) => ({ ...current, disabledAt: current.disabledAt ?? now() }), record(clientParty(user)));
+        // ONE transaction: the person is disabled, every phone they turned biometric sign-in on for is removed and
+        // every session ends. Nothing can fall between the three, so nothing is left to work again on re-enabling.
+        const ended = await auth.removeDevices(user, 'user disabled', source, { change: (current) => ({ ...current, disabledAt: current.disabledAt ?? now() }), userAudit: record(clientParty(user)), sessions: 'all' });
         await stores.auth.activations.deleteWhere({ userId: user.id });
-        await revokeClientSessions(requester, user, source, 'user disabled', true);
+        await append(opsParty(requester), 'client.session_revoked', 'success', clientParty(user), source, { sessions: String(ended?.sessionsEnded ?? 0), why: 'user disabled' });
         // A reset that was waiting has nobody left to reset.
         await auth.cancelAuthenticatorResets(user, 'account disabled', source);
         await notices.send({ id: user.id, email: user.email, name: user.name }, 'client', 'account_disabled');
@@ -2123,7 +2128,8 @@ ${
         'enabled',
         { verb: 'Re-enable', consequence: () => 'They can sign in again with the password and authenticator they had before.' },
         async (user, { record, source, requestId }) => {
-          await stores.directory.updateUser(user.id, (current) => ({ ...current, disabledAt: null }), record(clientParty(user)));
+          // (Again, in the transaction that re-enables: no phone registered before, or while, the person was disabled comes back with them.)
+          await auth.removeDevices(user, 'account re-enabled', source, { change: (current) => ({ ...current, disabledAt: null }), userAudit: record(clientParty(user)), sessions: 'all' });
           const token = requestId ?? randomToken().slice(0, 12);
           await notices.send({ id: user.id, email: user.email, name: user.name }, 'client', 'account_enabled', {}, { key: `security:client:${user.id}:account_enabled:${token}` });
           // A login that works again in their company: its admins are told, as for a new one.

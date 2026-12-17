@@ -245,8 +245,18 @@ const FORBIDDEN_FIELD = /"[^"]*(margin|markup|spread|bps|basis|wholesale|partner
 /** A provider's own parameter name in an error's list of fields (snake_case, or the second provider's names). */
 const FORBIDDEN_FIELD_NAME = /"fields":\[[^\]]*"([^"]*_[^"]*|clientAmounts|quoteRequestId|orderId|sourceCurrency|targetCurrency)"/;
 const FORBIDDEN_WORD = /mid[- ]?market|\bmargin|mark-?up|basis points?|\bbps\b|wholesale|revenue/i;
+/**
+ * An opaque value: a session token, a step-up permission, a challenge or device id. Twenty or more characters of
+ * the base64url alphabet with a capital, a small letter and a digit among them. Random text now and then spells
+ * "-Bps-" or "margin"; that is not the server saying anything, and the WORD scan does not read such a value.
+ * (Field NAMES are scanned as they are, and so is every value that reads as words: lower-case prose, however
+ * long and however hyphenated, is not masked.)
+ */
+const OPAQUE = /[A-Za-z0-9_-]{20,}/g;
+const looksRandom = (run: string): boolean => /[A-Z]/.test(run) && /[a-z]/.test(run) && /\d/.test(run);
 export function forbiddenInClientResponse(body: string): string | null {
-  return FORBIDDEN_MID.exec(body)?.[0] ?? FORBIDDEN_FIELD.exec(body)?.[0] ?? FORBIDDEN_FIELD_NAME.exec(body)?.[0] ?? FORBIDDEN_WORD.exec(body)?.[0] ?? null;
+  const prose = body.replace(OPAQUE, (run) => (looksRandom(run) ? '~'.repeat(run.length) : run));
+  return FORBIDDEN_MID.exec(body)?.[0] ?? FORBIDDEN_FIELD.exec(body)?.[0] ?? FORBIDDEN_FIELD_NAME.exec(body)?.[0] ?? FORBIDDEN_WORD.exec(prose)?.[0] ?? null;
 }
 
 /** Every margin in force anywhere (the default and each company's figures), in basis points. */

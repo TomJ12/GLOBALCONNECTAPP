@@ -105,6 +105,8 @@ const MAY: Record<StepUpAction, UserRole[]> = {
   // A person's own phones: anybody may register or remove their own.
   'device.enrol': ['creator', 'approver', 'admin'],
   'device.remove': ['creator', 'approver', 'admin'],
+  // A person's own account.
+  'account.sign_out_everywhere': ['creator', 'approver', 'admin'],
 };
 
 /**
@@ -307,7 +309,7 @@ export async function buildApp(deps: AppDeps) {
   opsAuth.attach(mail, notices);
   const authenticatorResets = new AuthenticatorResets(deps.stores, auth, mail, notices, config.authenticatorResetDelayMs, now, { secret: config.serverSecret, appUrl: config.appUrl });
   // (Registering or removing a phone always takes a fresh check, when the feature is on at all.)
-  const stepUpActions: StepUpAction[] = [...BASE_STEP_UP, ...(config.stepUpConversions ? (['conversion.book'] as const) : []), ...(config.deviceKeys ? (['device.enrol', 'device.remove'] as const) : [])];
+  const stepUpActions: StepUpAction[] = [...BASE_STEP_UP, 'account.sign_out_everywhere', ...(config.stepUpConversions ? (['conversion.book'] as const) : []), ...(config.deviceKeys ? (['device.enrol', 'device.remove'] as const) : [])];
   const devices = new DeviceKeys(deps.stores, config, auth, now);
 
   const app = Fastify({
@@ -633,6 +635,16 @@ export async function buildApp(deps: AppDeps) {
         return sessionView(context as CompanyContext);
       });
 
+      // "Sign out everywhere": every session (this one too) and every phone. A fresh authenticator CODE: a phone's
+      // signature does not buy it.
+      api.post('/account/sign-out-everywhere', { preHandler: limitAttempts }, async (request) => {
+        const context = await companyOf(request);
+        const grant = await auth.consumeStepUp(context, header(request, 'x-step-up-token'), 'account.sign_out_everywhere', {});
+        if (grant.deviceId !== undefined) throw new ApiError('forbidden', { reason: 'step_up_invalid' });
+        await auth.ownSignOutEverywhere(context, request.ip);
+        return { ok: true };
+      });
+
       // --- Step-up ------------------------------------------------------------
       api.post('/step-up', { preHandler: limitAttempts }, async (request) => {
         const context = await companyOf(request);
@@ -689,8 +701,9 @@ export async function buildApp(deps: AppDeps) {
           const context = await companyOf(request);
           const { id } = request.params as { id: string };
           if (!/^dev_[A-Za-z0-9_-]{8,64}$/.test(id)) throw new ApiError('not_found');
-          await auth.consumeStepUp(context, header(request, 'x-step-up-token'), 'device.remove', { deviceId: id });
-          await devices.remove(context, id, request.ip);
+          const grant = await auth.consumeStepUp(context, header(request, 'x-step-up-token'), 'device.remove', { deviceId: id });
+          // (A permission bought by a phone's signature removes that phone only.)
+          await devices.remove(context, id, grant.deviceId, request.ip);
           return { ok: true };
         });
       }

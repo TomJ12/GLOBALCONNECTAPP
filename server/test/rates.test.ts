@@ -549,6 +549,26 @@ test('the scan that guards every client response does catch the forbidden fields
   // And it is applied to what the API really sends: every rate reply in every test went through it (this call would have thrown).
   assert.equal((await h.call('GET', '/v1/rates/GBP/USD', { token: (await signedIn(BEN)).token })).status, 200);
   for (const fine of ['{"rate":"1.2934","buyRate":"1.3065","indicative":true}', '{"paymentId":"p1","itemId":"x"}', '{"kind":"server"}']) assert.equal(forbiddenInClientResponse(fine), null, fine);
+  // AN OPAQUE TOKEN IS NOT PROSE. Random base64url text now and then spells a forbidden word between its
+  // separators ("-Bps-", "_margin-"): a step-up permission, a session token or a phone's id that does so is not
+  // the server telling a client anything, and passes...
+  for (const token of ['Qx7-Bps-4kZp0aW_m3TtYv8sLr2NnEe5UuHh', 'aB3dE5-bps-9kLmN0pQrStUvWxYz12', 'zY9margin-Xw8Vu7Ts6Rq5Po4Nm3Lk2Ji1', 'dev_Ab1-BPS-Cd2Ef3Gh4Ij5Kl6M']) {
+    assert.match(token, /\bbps\b|margin/i);
+    for (const body of [`{"token":"${token}","expiresInSeconds":120}`, `{"challengeId":"${token}","message":"Global Connect device check v1\\nchallenge: ${token}\\ndevice: ${token}"}`, `{"items":[{"id":"${token}"}]}`]) assert.equal(forbiddenInClientResponse(body), null, body);
+  }
+  // ...while the scan is exactly as strict as before on FIELD NAMES (whatever their value) and on WORDS:
+  for (const leak of [
+    '{"bps":50}',
+    '{"token":"Qx7-Bps-4kZp0aW_m3TtYv8sLr2NnEe5UuHh","bps":50}',
+    '{"Qx7-Bps-4kZp0aW_m3TtYv8sLr2NnEe5UuHh":1}',
+    '{"note":"priced at 50 bps"}',
+    '{"note":"50 bps","token":"Qx7kZp0aW_m3TtYv8sLr2NnEe5UuHh"}',
+    '{"note":"the-margin-on-this-conversion-is-fifty"}',
+    '{"note":"our margin"}',
+    '{"note":"BPS"}',
+    '{"note":"ref-bps-12"}',
+    '{"note":"a-long-lower-case-run-that-says-wholesale-rate"}',
+  ]) assert.notEqual(forbiddenInClientResponse(leak), null, leak);
 });
 
 test('MOCK: the sample rates move as a deterministic walk in small steps, the same for everyone; a held quote does not move', async () => {

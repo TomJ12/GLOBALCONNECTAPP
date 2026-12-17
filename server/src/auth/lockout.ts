@@ -21,8 +21,11 @@
  * lock runs out the count starts again from nothing, so one guess per expiry
  * cannot keep an account locked or make the lock longer.
  *
- * The scope (`password`, `code`, `stepup`, `activation`) is part of the key:
- * failed step-up codes in a stolen session cannot lock sign-in.
+ * The scope (`password`, `code`, `stepup`, `activation`, `device`) is part of the key:
+ * failed step-up codes in a stolen session cannot lock sign-in. `device` is
+ * counted per registered PHONE, not per person: wrong signatures in a phone's
+ * name lock that phone's biometric path and nothing else, so nobody who knows
+ * a phone's id can lock its owner's password and code.
  *
  * Whether the account exists plays no part, so a locked answer says nothing
  * about existence.
@@ -32,7 +35,7 @@ import { ApiError } from '../errors';
 import { networkOf, sourceOf } from '../net';
 import type { AttemptRecord, Table } from '../store/types';
 
-export type LockScope = 'password' | 'code' | 'stepup' | 'activation';
+export type LockScope = 'password' | 'code' | 'stepup' | 'activation' | 'device';
 
 export interface Attempt {
   keys: string[];

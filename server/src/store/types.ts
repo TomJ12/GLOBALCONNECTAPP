@@ -193,6 +193,8 @@ export interface SessionRecord {
   companyId: string | null;
   createdAt: number;
   lastSeenAt: number;
+  /** Set when a registered phone's signature opened this session (not password and code): which phone. The session ends when that phone is removed. */
+  deviceId?: string;
 }
 
 export interface StepUpRecord {
@@ -251,14 +253,41 @@ export interface DeviceRegistry {
   add(record: DeviceRecord, max: number, audit?: AuditWith<DeviceRecord>): Promise<'added' | 'limit' | 'duplicate'>;
   get(id: string): Promise<DeviceRecord | null>;
   listFor(userId: string): Promise<DeviceRecord[]>;
-  /** Removes one phone of this person, with the questions put to it and the permissions it gave. Null: it was not theirs, or not there. */
+  /**
+   * Removes one phone of this person, with the questions put to it, the permissions it gave, and THE SESSIONS IT
+   * OPENED (and their permissions): all in one transaction. Null: it was not theirs, or not there.
+   */
   remove(id: string, userId: string, audit?: AuditWith<DeviceRecord>): Promise<DeviceRecord | null>;
-  /** Removes every phone of this person. Returns those removed. */
-  removeAll(userId: string, audit?: AuditWith<DeviceRecord[]>): Promise<DeviceRecord[]>;
+  /**
+   * Removes every phone of this person, each as `remove` does, in ONE transaction with whatever caused it:
+   *  - `change`: the change to the account itself (a new password, credentials cleared, disabled). If it returns
+   *    null NOTHING happens and the answer is null: the account is not changed and no phone is removed.
+   *  - `sessions`: `all` ends every session of the person (and their permissions and sign-in challenges);
+   *    `keep` ends every session but that one, which stops being a phone's session if it was one.
+   *    Left out: only the sessions the phones opened.
+   */
+  removeAll(userId: string, audit?: AuditWith<DeviceRecord[]>, also?: RemoveAllAlso): Promise<RemovedAll | null>;
+  /**
+   * Stores a question for a phone. A phone has at most `max` waiting for one purpose: those that have run out go
+   * first, then the OLDEST make room. It never refuses, so asking says nothing about the phone.
+   */
+  ask(key: string, record: DeviceChallengeRecord, max: number, now: number): Promise<void>;
   /** In one transaction: the phone is still this person's, it is marked as used, and the session is written. False: no session. */
   signIn(deviceId: string, userId: string, at: number, sessionKey: string, session: SessionRecord): Promise<boolean>;
   /** In one transaction: the phone is still this person's, the session it acts in still exists, and the permission is written. False: no permission. */
   stepUp(deviceId: string, userId: string, at: number, sessionKey: string, grantKey: string, grant: StepUpRecord): Promise<boolean>;
+}
+
+export interface RemoveAllAlso {
+  change?: (user: UserRecord) => UserRecord | null;
+  userAudit?: AuditWith<UserRecord>;
+  sessions?: 'all' | { keep: string };
+}
+export interface RemovedAll {
+  /** The account after `change` (null when there was no `change`). */
+  user: UserRecord | null;
+  removed: DeviceRecord[];
+  sessionsEnded: number;
 }
 
 export interface AttemptRecord {

@@ -120,8 +120,12 @@ for (const mode of MODES) {
       assert.ok(removed, where);
       assert.ok(signedIn.status === 200 || refused(signedIn), where);
       assert.ok(steppedUp.status === 200 || refused(steppedUp), where);
-      // A session is made only by a sign-in that succeeded.
-      assert.equal(await sessions(), before + (signedIn.status === 200 ? 1 : 0), where);
+      // WHATEVER the order: no session the removed phone opened is left. One it was given a moment before the
+      // removal ended with the phone (in the removal's own transaction); one cannot have been made after.
+      assert.equal(await sessions(), before, where);
+      assert.equal(await h.stores.auth.sessions.count((item) => item.deviceId === deviceId), 0, where);
+      if (signedIn.status === 200) assert.equal((await h.call('GET', '/v1/balances', { token: signedIn.json.token })).status, 401, where);
+      assert.equal((await h.call('GET', '/v1/balances', { token })).status, 200, 'the owner’s own session is untouched');
       // WHATEVER the order: no permission given by the removed phone is left, so a payment with one is refused.
       assert.equal(await h.stores.auth.stepUps.count((item) => item.deviceId === deviceId), 0, where);
       if (steppedUp.status === 200) {
@@ -151,10 +155,11 @@ for (const mode of MODES) {
     const checked = (await h.stores.audit.query({ action: 'client.sign_in', limit: 1000 })).filter((entry) => entry.detail.reason === 'bad_signature').length;
     assert.ok(checked <= threshold, `${checked} wrong signatures were checked; the lockout allows ${threshold}: ${JSON.stringify([...new Set(replies.map((reply) => `${reply.status} ${reasonOf(reply)}`))])}`);
     assert.ok(replies.filter((reply) => reply.status === 200).length <= 1);
-    assert.ok(replies.every((reply) => reply.status === 200 || refused(reply) || (reply.status === 429 && reasonOf(reply) === 'locked')));
-    // If the right one did not get in first and clear the count, the account is now locked: for a right signature too.
+    // ONE answer to every refusal, the lock included.
+    assert.ok(replies.every((reply) => reply.status === 200 || refused(reply)), JSON.stringify([...new Set(replies.map((reply) => `${reply.status} ${reasonOf(reply)}`))]));
+    // If the right one did not get in first and clear the count, the PHONE is now locked: for a right signature too.
     const after = await phoneSignIn(h, deviceId, phone);
-    if (replies.every((reply) => reply.status !== 200)) assert.deepEqual([after.status, reasonOf(after)], [429, 'locked']);
+    if (replies.every((reply) => reply.status !== 200)) assert.ok(refused(after));
     // And with NO right one among them: exactly the threshold are checked, and it is locked.
     await h.stores.auth.attempts.deleteWhere(() => true);
     const more: { challengeId: string; message: string }[] = [];
@@ -163,8 +168,10 @@ for (const mode of MODES) {
     await Promise.all(more.map((question, index) => afterTurns(index % 5, () => signInAnswer(h, question.challengeId, wrong.sign(question.message)))));
     const nowWrong = (await h.stores.audit.query({ action: 'client.sign_in', limit: 1000 })).filter((entry) => entry.detail.reason === 'bad_signature').length;
     assert.equal(nowWrong - beforeWrong, threshold, 'exactly as many as the lockout allows were looked at');
-    const locked = await phoneSignIn(h, deviceId, phone);
-    assert.deepEqual([locked.status, reasonOf(locked)], [429, 'locked']);
+    assert.ok(refused(await phoneSignIn(h, deviceId, phone)), 'the phone is locked');
+    // Its owner is not: the password and the code were not counted against.
+    assert.equal((await h.login(EMAIL, secret)).status, 200);
+    assert.equal((await h.stores.auth.attempts.list()).filter((item) => !item.subject.startsWith('device:') && item.failures > 0).length, 0);
     assertAuditIntact(h, 'after wrong signatures at once');
   });
 

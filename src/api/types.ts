@@ -41,7 +41,7 @@ export interface Capabilities {
 }
 
 /** Actions that can need a fresh authenticator code. */
-export type StepUpAction = 'payment.create' | 'payment.approve' | 'payment.reject' | 'payment.cancel' | 'beneficiary.create' | 'conversion.book' | 'device.enrol' | 'device.remove';
+export type StepUpAction = 'payment.create' | 'payment.approve' | 'payment.reject' | 'payment.cancel' | 'beneficiary.create' | 'conversion.book' | 'device.enrol' | 'device.remove' | 'account.sign_out_everywhere';
 
 /** A signed-in person acting for one company. */
 export interface Session {
@@ -107,6 +107,8 @@ export interface OwnSession {
   id: string;
   current: boolean;
   device: string;
+  /** Set when a phone registered for biometric sign-in opened it: the name its owner gave that phone. */
+  phone?: string | null;
   signedInAt: string;
   lastActiveAt: string;
 }

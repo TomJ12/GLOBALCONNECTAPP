@@ -187,4 +187,8 @@ CREATE INDEX device_challenges_user ON device_challenges (json_extract(data, '$.
 CREATE INDEX device_challenges_device ON device_challenges (json_extract(data, '$.deviceId'));
 CREATE INDEX step_ups_device ON step_ups (json_extract(data, '$.deviceId'));
 `,
+  // 13: a session remembers which registered phone opened it (if one did), so that it ends with that phone.
+  `
+CREATE INDEX sessions_device ON sessions (json_extract(data, '$.deviceId'));
+`,
 ];

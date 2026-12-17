@@ -10,14 +10,24 @@ export interface TestPhone {
   publicKey: string;
   /** What the phone's key signs (after its owner's face or fingerprint, on a real phone). */
   sign: (message: string) => string;
+  /** The OTHER valid signature over the same message (s above half the group order), which the server does not accept. */
+  signHighS: (message: string) => string;
 }
+
+const N = BigInt('0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551');
+const sOf = (signature: Buffer) => BigInt(`0x${signature.subarray(32).toString('hex')}`);
+const withS = (signature: Buffer, s: bigint) => Buffer.concat([signature.subarray(0, 32), Buffer.from(s.toString(16).padStart(64, '0'), 'hex')]);
+/** As the app does before it sends a signature (src/device/lowS.ts): of (r, s) and (r, n - s), the one with the smaller s. */
+const lowS = (signature: Buffer) => (sOf(signature) > N / 2n ? withS(signature, N - sOf(signature)) : signature);
+const highS = (signature: Buffer) => (sOf(signature) > N / 2n ? signature : withS(signature, N - sOf(signature)));
 
 export function testPhone(): TestPhone {
   const { privateKey, publicKey } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
   const jwk = publicKey.export({ format: 'jwk' }) as { x: string; y: string };
   const [x, y] = [Buffer.from(jwk.x, 'base64url'), Buffer.from(jwk.y, 'base64url')];
   const compressed = Buffer.concat([Buffer.from([(y[y.length - 1] as number) % 2 === 0 ? 2 : 3]), x]);
-  return { publicKey: compressed.toString('base64url'), sign: (message) => signWith('sha256', Buffer.from(message, 'utf8'), { key: privateKey, dsaEncoding: 'ieee-p1363' }).toString('base64url') };
+  const raw = (message: string) => signWith('sha256', Buffer.from(message, 'utf8'), { key: privateKey, dsaEncoding: 'ieee-p1363' });
+  return { publicKey: compressed.toString('base64url'), sign: (message) => lowS(raw(message)).toString('base64url'), signHighS: (message) => highS(raw(message)).toString('base64url') };
 }
 
 type Reply = Awaited<ReturnType<Harness['call']>>;

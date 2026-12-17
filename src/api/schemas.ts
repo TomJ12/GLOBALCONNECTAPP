@@ -43,7 +43,7 @@ const fixedSide = z.enum(['sell', 'buy']);
 
 const user = z.object({ id: text, email: text, displayName: text });
 const company = z.object({ id: text, name: text });
-export const stepUpAction = z.enum(['payment.create', 'payment.approve', 'payment.reject', 'payment.cancel', 'beneficiary.create', 'conversion.book', 'device.enrol', 'device.remove']);
+export const stepUpAction = z.enum(['payment.create', 'payment.approve', 'payment.reject', 'payment.cancel', 'beneficiary.create', 'conversion.book', 'device.enrol', 'device.remove', 'account.sign_out_everywhere']);
 export const capabilities = z.object({ forwardContracts: z.boolean(), paymentApprovals: z.boolean(), deviceKeys: z.boolean().optional() });
 export const session: z.ZodType<Session> = z.object({
   user,
@@ -68,7 +68,7 @@ export const ok = z.object({ ok: z.literal(true) });
 export const passwordResetStart = z.object({ passwordPolicy: z.object({ minLength: z.number() }) });
 export const recoveryCodes = z.object({ recoveryCodes: z.array(z.string()) });
 export const ownSessions = z.object({
-  items: z.array(z.object({ id: z.string(), current: z.boolean(), device: z.string(), signedInAt: z.string(), lastActiveAt: z.string() })),
+  items: z.array(z.object({ id: z.string(), current: z.boolean(), device: z.string(), phone: z.string().nullable().optional(), signedInAt: z.string(), lastActiveAt: z.string() })),
 });
 export const totpEnrolment: z.ZodType<TotpEnrolment> = z.object({ otpauthUri: z.string().startsWith('otpauth://'), secret: z.string().min(16) });
 export const activationResult: z.ZodType<ActivationResult> = z.object({ recoveryCodes: z.array(z.string().min(8)).min(1) });

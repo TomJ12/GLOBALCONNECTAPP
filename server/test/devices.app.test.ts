@@ -88,6 +88,10 @@ test('THE APP AND THE SERVER AGREE: the app registers a phone, signs in with it,
   assert.equal(isStepUpQuestion(forRemoval.message, device.id, 'device.remove', { deviceId: device.id }), true);
   await app.deviceKeys.authorizeAction('device.remove', { deviceId: device.id }, forRemoval.challengeId, await sign(forRemoval.message));
   await app.deviceKeys.remove(device.id);
+  // The session was one the phone had opened: it ended with the phone, and the app is told so in the usual way.
+  await assert.rejects(app.deviceKeys.list(), (error: ProviderError) => error.kind === 'unauthorized');
+  const back = await app.signIn(AMIRA, PASSWORD);
+  await app.completeSignIn(back.challengeId, h.freshCode(secret), 'totp');
   assert.deepEqual((await app.deviceKeys.list()).items, []);
   const dead = await app.deviceKeys.signInChallenge(device.id);
   assert.equal(isSignInQuestion(dead.message, device.id), true, 'a removed phone is asked a question like any other');

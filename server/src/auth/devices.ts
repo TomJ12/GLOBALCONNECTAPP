@@ -15,8 +15,17 @@
  * or not the answer is right) and for a short time; it is for one phone, one person, one purpose and, for a
  * step-up, one session, company, action and payload. A wrong or malformed signature, a question that was used,
  * has run out, was never asked, or was asked of another phone or in another session, and a phone that has been
- * removed: all get ONE answer (`device_invalid`), so nothing can be learnt from which it was. A wrong signature
- * counts against the same lock as a wrong code, counted BEFORE it is checked.
+ * removed: all get ONE answer (`device_invalid`), so nothing can be learnt from which it was.
+ *
+ * WRONG SIGNATURES ARE COUNTED ON THE PHONE, not on its owner. Each registered phone has its own counter and its
+ * own lock (auth/lockout.ts, scope `device`), counted BEFORE the signature is looked at. While it runs that phone
+ * gets the same `device_invalid` as for anything else, and nothing else is affected: the owner's password and
+ * authenticator code are counted elsewhere, so nobody who has learnt a phone's id can lock its owner out of
+ * them. (And a lock on the password does not stop a registered phone: it is a different pair of factors.)
+ *
+ * A session a phone opens REMEMBERS the phone, and ends with it: removing a phone ends the sessions it opened in
+ * the transaction that removes it. A good signature from the owner's phone, like a good code, cancels an
+ * authenticator reset that is waiting out its delay.
  *
  * A phone that is removed while it is answering gets nothing: that the phone is still registered is checked in
  * the transaction that writes the session or the permission (store/sqlite/devices.ts).
@@ -29,7 +38,7 @@ import { canonicalJson } from '@/api/canonical';
 import type { StepUpAction } from '@/api/types';
 
 import type { Config } from '../config';
-import { isP256PublicKey, randomToken, sha256, verifyP256 } from '../crypto';
+import { deviceRef, isP256PublicKey, randomToken, sha256, verifyP256 } from '../crypto';
 import { ApiError } from '../errors';
 import type { AuditParty, DeviceChallengeRecord, DeviceRecord, Stores, UserRecord } from '../store/types';
 import { hasControlCharacters } from '../validate';
@@ -61,8 +70,18 @@ const usable = (user: UserRecord | null): user is UserRecord => user !== null &&
 /** The one answer to anything that is not a good signature over a live question from a registered phone. */
 const refused = (): ApiError => new ApiError('validation', { reason: 'device_invalid' });
 const NOBODY: AuditParty = { type: 'client', id: null, label: 'unidentified phone' };
-/** The most questions one phone can have waiting. More than any real use; a bound on what an unauthenticated caller can make the server store. */
-const MAX_LIVE_CHALLENGES = 20;
+/**
+ * The most questions one phone can have waiting FOR ONE PURPOSE. More than any real use; a bound on what a caller
+ * can make the server store. At the bound the oldest question makes room (it is never "too many": that would
+ * say the phone exists, and would let anybody who knows its id stop it being asked). Sign-in questions, which
+ * anybody can ask for, never push out step-up questions, which only the owner's session can.
+ */
+export const MAX_LIVE_CHALLENGES = 20;
+/** Actions a phone's signature never buys: they take the authenticator code. */
+const CODE_ONLY: readonly StepUpAction[] = ['device.enrol', 'account.sign_out_everywhere'];
+/** A phone may answer for this action with this payload? Removing a phone: only the phone itself. */
+const phoneMayAnswer = (action: StepUpAction, payload: unknown, deviceId: string): boolean =>
+  !CODE_ONLY.includes(action) && (action !== 'device.remove' || (typeof payload === 'object' && payload !== null && (payload as { deviceId?: unknown }).deviceId === deviceId));
 export const DEVICE_NAME_MAX = 40;
 
 /** What a new phone signs to show that it holds the key it registers. Bound to the single-use permission the registration is made with. */
@@ -118,22 +137,31 @@ export class DeviceKeys {
     const at = this.now();
     const record: DeviceRecord = { id: `dev_${randomToken().slice(0, 24)}`, userId: context.user.id, publicKey: input.publicKey, name, platform: input.platform, createdAt: at, lastUsedAt: null };
     // Counted and written in one transaction, with its audit entry: the limit holds however many arrive at once.
-    const outcome = await this.stores.devices.add(record, this.config.deviceKeysMax, (saved) => ({ at, actor: who, target: who, action: 'client.device.enrol', outcome: 'success', source, detail: { device: saved.id, name: saved.name, platform: saved.platform } }));
+    const outcome = await this.stores.devices.add(record, this.config.deviceKeysMax, (saved) => ({ at, actor: who, target: who, action: 'client.device.enrol', outcome: 'success', source, detail: { device: deviceRef(saved.id), name: saved.name, platform: saved.platform } }));
     if (outcome === 'limit') return fail('limit', new ApiError('validation', { reason: 'too_many_devices' }));
     if (outcome === 'duplicate') return fail('duplicate', new ApiError('validation', { fields: ['publicKey'] }));
     await this.auth.notice(context.user, 'device_added', { about: record.name });
     return view(record);
   }
 
-  /** Removes one of the person's own phones. The caller has already spent a step-up permission for exactly this removal. */
-  async remove(context: SessionContext, deviceId: string, source = ''): Promise<void> {
+  /**
+   * Removes one of the person's own phones, and ends the sessions it opened. The caller has already spent a step-up
+   * permission for exactly this removal; `grantedBy` is the phone whose signature bought it, if one did. A phone's
+   * signature removes THAT phone only: to remove another takes the authenticator code.
+   */
+  async remove(context: SessionContext, deviceId: string, grantedBy: string | undefined, source = ''): Promise<void> {
     const who = partyOf(context.user);
     const at = this.now();
-    const removed = await this.stores.devices.remove(deviceId, context.user.id, (record) => ({ at, actor: who, target: who, action: 'client.device.remove', outcome: 'success', source, detail: { device: record.id, name: record.name } }));
+    if (grantedBy !== undefined && grantedBy !== deviceId) {
+      await this.auth.record('client.device.remove', 'failure', who, source, { reason: 'not_a_code' });
+      throw new ApiError('forbidden', { reason: 'step_up_invalid' });
+    }
+    const removed = await this.stores.devices.remove(deviceId, context.user.id, (record) => ({ at, actor: who, target: who, action: 'client.device.remove', outcome: 'success', source, detail: { device: deviceRef(record.id), name: record.name } }));
     if (!removed) {
       await this.auth.record('client.device.remove', 'failure', who, source, { reason: 'not_found' });
       throw new ApiError('not_found');
     }
+    await this.auth.forgetDevice(removed.id);
     await this.auth.notice(context.user, 'device_removed', { about: removed.name });
   }
 
@@ -145,10 +173,8 @@ export class DeviceKeys {
     const expiresInSeconds = Math.floor(this.config.deviceChallengeTtlMs / 1000);
     if (real) {
       const now = this.now();
-      // Old questions to this phone are cleared; a phone can have only so many waiting.
-      await this.stores.auth.deviceChallenges.deleteWhere({ deviceId: record.deviceId }, (item) => item.expiresAt <= now);
-      if ((await this.stores.auth.deviceChallenges.count({ deviceId: record.deviceId })) >= MAX_LIVE_CHALLENGES) throw new ApiError('rate_limited', { retryAfterSeconds: expiresInSeconds });
-      await this.stores.auth.deviceChallenges.put(sha256(challengeId), { ...record, message, expiresAt: now + this.config.deviceChallengeTtlMs });
+      // Stored in one transaction with the clearing of this phone's old questions; the oldest make room. Never refused.
+      await this.stores.devices.ask(sha256(challengeId), { ...record, message, expiresAt: now + this.config.deviceChallengeTtlMs }, MAX_LIVE_CHALLENGES, now);
     }
     return { challengeId, message, expiresInSeconds };
   }
@@ -167,10 +193,11 @@ export class DeviceKeys {
 
   /** A question for one of the person's phones: "do this action with exactly this payload, in this session, for this company". */
   async stepUpChallenge(context: SessionContext, action: StepUpAction, payload: unknown, deviceId: string): Promise<DeviceChallenge> {
-    // Registering a phone takes an authenticator code: no phone can vouch for another.
-    if (action === 'device.enrol') throw refused();
     const device = await this.stores.devices.get(deviceId);
     if (!device || device.userId !== context.user.id) throw refused();
+    // Registering a phone, signing out everywhere and removing ANOTHER phone take an authenticator code: no phone
+    // can vouch for a new phone or switch another one off.
+    if (!phoneMayAnswer(action, payload, device.id)) throw refused();
     return this.ask({ userId: context.user.id, deviceId: device.id, purpose: 'step_up', sessionId: context.session.id, companyId: context.company?.id ?? null, action, payloadHash: sha256(canonicalJson(payload)) }, true);
   }
 
@@ -184,14 +211,15 @@ export class DeviceKeys {
     challengeId: string,
     signature: string,
     purpose: DeviceChallengeRecord['purpose'],
-    scope: 'code' | 'stepup',
     source: string,
     fits: (challenge: DeviceChallengeRecord) => boolean,
     failed: (who: AuditParty, reason: string) => Promise<void>,
   ): Promise<{ challenge: DeviceChallengeRecord; device: DeviceRecord; user: UserRecord; attempt: Awaited<ReturnType<AuthService['countAttempt']>> }> {
     const challenge = typeof challengeId === 'string' && challengeId.length <= 128 ? await this.stores.auth.deviceChallenges.take(sha256(challengeId)) : null;
     if (!challenge || challenge.purpose !== purpose || challenge.expiresAt <= this.now() || !fits(challenge)) {
-      await failed(NOBODY, !challenge ? 'no_such_challenge' : challenge.expiresAt <= this.now() ? 'expired' : 'not_for_this');
+      // An answer to a question that does not exist, from nobody in particular, is NOT put on record: anybody can
+      // send any number of them, and each would be a row in the audit log. (In a session it is: `failed` knows who.)
+      if (challenge || purpose === 'step_up') await failed(NOBODY, !challenge ? 'no_such_challenge' : challenge.expiresAt <= this.now() ? 'expired' : 'not_for_this');
       throw refused();
     }
     const device = await this.stores.devices.get(challenge.deviceId);
@@ -200,10 +228,18 @@ export class DeviceKeys {
       await failed(found ? partyOf(found) : NOBODY, !device ? 'device_removed' : 'account_unusable');
       throw refused();
     }
-    // Counted BEFORE the signature is looked at, on the counter wrong codes are counted on. (Throws while a lock runs.)
-    const attempt = await this.auth.countAttempt(scope, found, source);
+    // Counted BEFORE the signature is looked at, on THIS PHONE's counter. While its lock runs the answer is the one
+    // answer, like every other refusal; the owner's password and code are not counted here and are not locked.
+    let attempt: Awaited<ReturnType<AuthService['countAttempt']>>;
+    try {
+      attempt = await this.auth.countAttempt(device.id, found, source);
+    } catch (error) {
+      if (!(error instanceof ApiError) || error.options.reason !== 'locked') throw error;
+      await failed(partyOf(found), 'device_locked');
+      throw refused();
+    }
     if (!verifyP256(device.publicKey, challenge.message, signature)) {
-      await this.auth.attemptFailed(attempt, found, scope, source);
+      await this.auth.attemptFailed(attempt, found, deviceRef(device.id), source);
       await failed(partyOf(found), 'bad_signature');
       throw refused();
     }
@@ -213,9 +249,9 @@ export class DeviceKeys {
   /** The registered phone, and the biometric that unlocks its key, in place of password and code. An ordinary session. */
   async signIn(challengeId: string, signature: string, source = '', agent = ''): Promise<SignedIn> {
     const failed = (who: AuditParty, reason: string) => this.auth.record('client.sign_in', 'failure', who, source, { stage: 'device', method: 'device', reason });
-    const { device, user, attempt } = await this.answer(challengeId, signature, 'sign_in', 'code', source, () => true, failed);
-    // The session is written in the transaction that checks the phone is STILL registered.
-    const opened = await this.auth.openSession(user, source, agent, { method: 'device', device: device.id }, (sessionKey, session) => this.stores.devices.signIn(device.id, user.id, this.now(), sessionKey, session));
+    const { device, user, attempt } = await this.answer(challengeId, signature, 'sign_in', source, () => true, failed);
+    // The session is written in the transaction that checks the phone is STILL registered, and remembers the phone.
+    const opened = await this.auth.openSession(user, source, agent, { method: 'device', device: deviceRef(device.id) }, (sessionKey, session) => this.stores.devices.signIn(device.id, user.id, this.now(), sessionKey, session), device.id);
     if (!opened) {
       // Removed while it was answering. Not a wrong signature: not counted.
       await this.auth.attemptForgiven(attempt);
@@ -223,6 +259,9 @@ export class DeviceKeys {
       throw refused();
     }
     await this.auth.attemptPassed(attempt);
+    // The real owner is here, with a factor a pending authenticator reset would have thrown away: it is cancelled,
+    // exactly as a sign-in with password and code cancels it.
+    await this.auth.cancelAuthenticatorResets(opened.context.user, 'signed in with a registered phone', source);
     return opened;
   }
 
@@ -232,9 +271,9 @@ export class DeviceKeys {
     const failed = (who: AuditParty, reason: string) => this.auth.record('client.step_up', 'failure', who.id ? who : partyOf(context.user), source, { ...(wanted ? { for: wanted } : {}), method: 'device', reason });
     const fits = (challenge: DeviceChallengeRecord): boolean => {
       wanted = challenge.action ?? null;
-      return challenge.userId === context.user.id && challenge.sessionId === context.session.id && (challenge.companyId ?? null) === (context.company?.id ?? null) && challenge.action !== undefined && challenge.payloadHash !== undefined;
+      return challenge.userId === context.user.id && challenge.sessionId === context.session.id && (challenge.companyId ?? null) === (context.company?.id ?? null) && challenge.action !== undefined && challenge.payloadHash !== undefined && !CODE_ONLY.includes(challenge.action);
     };
-    const { challenge, device, user, attempt } = await this.answer(challengeId, signature, 'step_up', 'stepup', source, fits, failed);
+    const { challenge, device, user, attempt } = await this.answer(challengeId, signature, 'step_up', source, fits, failed);
     const token = randomToken();
     const granted = await this.stores.devices.stepUp(device.id, user.id, this.now(), context.tokenHash, sha256(token), {
       userId: user.id,
@@ -251,7 +290,8 @@ export class DeviceKeys {
       throw refused();
     }
     await this.auth.attemptPassed(attempt);
-    await this.auth.record('client.step_up', 'success', partyOf(user), source, { for: challenge.action as string, method: 'device', device: device.id });
+    await this.auth.record('client.step_up', 'success', partyOf(user), source, { for: challenge.action as string, method: 'device', device: deviceRef(device.id) });
+    await this.auth.cancelAuthenticatorResets(user, 'a registered phone’s signature was accepted', source);
     return { token, expiresInSeconds: Math.floor(this.config.stepUpTtlMs / 1000) };
   }
 }

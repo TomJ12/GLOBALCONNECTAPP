@@ -4,6 +4,7 @@ import { afterEach, test } from 'node:test';
 import { assertAnotherAdmin, assertStaffRemovalAllowed, CONFIRM_TTL_MS, OpsError } from '../src/ops/console';
 import { StoreConflict, type OpsRole } from '../src/store/types';
 import { loadConfig, opsModeLine } from '../src/config';
+import { deviceRef } from '../src/crypto';
 import { enrolled, phoneSignIn, testPhone } from './support/phone';
 import { ADMIN_TOKEN, AMIRA, BEN, DANA, harness as baseHarness, PASSWORD, TEST_DATA_KEY, type Harness, confirmed, confirmTokenOf, OPS_PASSWORD } from './helpers';
 
@@ -366,7 +367,7 @@ test('ops: every action needs its confirmation (bound to session, action and pay
     company1: 'co_northfield',
     role1: 'creator',
     // A phone of Ben's, registered for biometric sign-in (put there below), for the route that removes one.
-    deviceId: 'dev_everyActionTest000000000',
+    phone: deviceRef('dev_everyActionTest000000000'),
     // Ben is attached to Northfield (he is not in it) and removed from Castlebrook (he is).
     companyId: route.endsWith('/remove') ? 'co_castlebrook' : 'co_northfield',
     role: route.startsWith('/ops/staff') ? 'ops' : 'approver',
@@ -1915,7 +1916,7 @@ test('authenticator reset: once approved NOTHING changes for 24 hours; the clien
   const due = new Date(h.clock.now + 24 * HOUR_MS).toISOString().slice(0, 16).replace('T', ' ');
   assert.equal(noticesTo(AMIRA).length, 1);
   assert.match(noticesTo(AMIRA)[0] ?? '', new RegExp(`It has NOT happened yet\\. It will not happen before ${due} UTC\\. After that your current password, authenticator and recovery codes will stop working`));
-  assert.match(noticesTo(AMIRA)[0] ?? '', /sign in now with your current password and authenticator code \(that cancels the reset\)/);
+  assert.match(noticesTo(AMIRA)[0] ?? '', /sign in now, with your current password and authenticator code or on a phone you have turned biometric sign-in on for \(either cancels the reset\)/);
   // Its one link is "this was not me", which can only cancel this reset (recovery.test.ts).
   assert.deepEqual((noticesTo(AMIRA)[0] ?? '').match(/https?:\S+/g)?.map((link) => link.replace(/#token=.*/, '#token=')), ['https://app.globalconnect.example/cancel-reset#token='.replace('https://app.globalconnect.example', h.config.appUrl)]);
   // Staff see it waiting, with when it takes effect; an ops admin is offered Cancel, an ops user is not.
@@ -3312,11 +3313,18 @@ test('phones registered for biometric sign-in: staff see their names (never a ke
   const page = (await olu.browser.get('/ops/users/usr_amira')).body;
   assert.match(page, /<h2>Phones with biometric sign-in<\/h2>[^]*<td>Lost phone<\/td><td>iPhone<\/td>[^]*<td>Desk phone<\/td>/);
   assert.ok(![lost.publicKey, kept.publicKey].some((key) => page.includes(key)), 'no key is ever on a console page');
+  // Nor a phone's ID (what a phone presents to be asked a question): the form names the phone by a reference.
+  assert.ok(![lostId, keptId].some((id) => page.includes(id)), 'no phone id is on a console page');
+  assert.ok(page.includes(`name="phone" value="${deviceRef(lostId)}"`));
+  assert.equal((await olu.browser.post('/ops/users/usr_amira/devices/remove', { phone: lostId })).status, 409, 'the id itself names nothing here');
+  // The lost phone is signed in somewhere, and so is the desk phone.
+  const onLostPhone = (await phoneSignIn(h, lostId, lost)).json.token as string;
+  const onDeskPhone = (await phoneSignIn(h, keptId, kept)).json.token as string;
   // Removing one: the confirmation says which and asks for the staff member's password. A wrong password removes nothing.
-  const confirm = await olu.browser.post('/ops/users/usr_amira/devices/remove', { deviceId: lostId });
+  const confirm = await olu.browser.post('/ops/users/usr_amira/devices/remove', { phone: deviceRef(lostId) });
   assert.match(confirm.body, /Turn off biometric sign-in on the phone “Lost phone” of client Amira Shah/);
   assert.match(confirm.body, /name="password"/);
-  assert.equal((await olu.browser.post('/ops/users/usr_amira/devices/remove', { deviceId: lostId, _confirm: confirmTokenOf(confirm.body) as string, password: 'not the password' })).status, 400);
+  assert.equal((await olu.browser.post('/ops/users/usr_amira/devices/remove', { phone: deviceRef(lostId), _confirm: confirmTokenOf(confirm.body) as string, password: 'not the password' })).status, 400);
   assert.deepEqual(await phones(), ['Lost phone', 'Desk phone']);
   // If its record cannot be written, it is not removed (one transaction).
   const log = h.stores.audit as unknown as { appendNow(entry: { action: string; outcome: string }): void };
@@ -3325,21 +3333,26 @@ test('phones registered for biometric sign-in: staff see their names (never a ke
     if (entry.action === 'ops.client.device.remove' && entry.outcome === 'success') throw new Error('the audit log could not be written');
     appendNow(entry);
   };
-  assert.equal((await olu.act('/ops/users/usr_amira/devices/remove', { deviceId: lostId })).status, 500);
+  assert.equal((await olu.act('/ops/users/usr_amira/devices/remove', { phone: deviceRef(lostId) })).status, 500);
   assert.deepEqual(await phones(), ['Lost phone', 'Desk phone']);
   log.appendNow = appendNow;
   // Removed: by an `ops` user alone, in either mode (it takes access away).
   const mails = h.outbox.sent.length;
-  assert.equal((await olu.act('/ops/users/usr_amira/devices/remove', { deviceId: lostId })).status, 303);
+  assert.equal((await olu.act('/ops/users/usr_amira/devices/remove', { phone: deviceRef(lostId) })).status, 303);
   assert.deepEqual(await phones(), ['Desk phone']);
+  // THE SESSION THE LOST PHONE OPENED ENDED WITH IT (same transaction); the others did not.
+  assert.equal((await h.call('GET', '/v1/balances', { token: onLostPhone })).status, 401);
+  assert.equal((await h.call('GET', '/v1/balances', { token: onDeskPhone })).status, 200);
+  assert.equal((await h.call('GET', '/v1/balances', { token })).status, 200);
   assert.equal((await phoneSignIn(h, lostId, lost)).json.error.reason, 'device_invalid');
+  assert.ok(!(await h.stores.audit.query({ limit: 100_000 })).some((entry) => JSON.stringify(entry).includes(lostId)), 'the audit log names a phone by its name and a reference, never by its id');
   assert.equal((await phoneSignIn(h, keptId, kept)).status, 200);
   assert.deepEqual((await audit('ops.client.device.remove')).filter((entry) => entry.outcome === 'success').map((entry) => [entry.actor.label, entry.target?.label, entry.detail.name]), [[olu.email, AMIRA, 'Lost phone']]);
   await h.mail.pump();
   const sent = h.outbox.sent.slice(mails);
   assert.match(sent.find((message) => message.to === AMIRA)?.text ?? '', /Biometric sign-in was turned off for a phone: Lost phone\./);
   assert.match(sent.find((message) => message.to === 'director@oversight.example')?.text ?? '', /What: Turn off biometric sign-in on the phone “Lost phone” of client Amira Shah/);
-  assert.equal((await olu.act('/ops/users/usr_amira/devices/remove', { deviceId: lostId })).status, 409, 'already gone');
+  assert.equal((await olu.act('/ops/users/usr_amira/devices/remove', { phone: deviceRef(lostId) })).status, 409, 'already gone');
 
   // "REVOKE ALL SESSIONS" signs the person out everywhere AND turns biometric sign-in off on every phone.
   assert.ok((await h.stores.auth.sessions.count({ userId: 'usr_amira' })) > 0);
@@ -3352,13 +3365,42 @@ test('phones registered for biometric sign-in: staff see their names (never a ke
   const again = (await h.login(AMIRA, amira.secret)).json.token as string;
   const third = testPhone();
   const thirdId = await enrolled(h, again, amira.secret, third, 'Third phone');
+  // ...IN ONE TRANSACTION with the disabling: if the phones cannot be removed, the person is not disabled.
+  const db = h.stores.db;
+  const run = db.run.bind(db);
+  db.run = ((sql: string, ...params: unknown[]) => {
+    if (/^DELETE FROM device_keys/.test(sql)) throw new Error('the disk failed while the phones were being removed');
+    return (run as (sql: string, ...params: unknown[]) => unknown)(sql, ...params);
+  }) as typeof db.run;
+  assert.equal((await admin.act('/ops/users/usr_amira/disable')).status, 500);
+  db.run = run;
+  assert.equal((await h.stores.directory.getUser('usr_amira'))?.disabledAt ?? null, null, 'not disabled: nothing fell between');
+  assert.deepEqual(await phones(), ['Third phone']);
+  assert.equal((await audit('ops.client.disable')).filter((entry) => entry.outcome === 'success').length, 0);
   assert.equal((await admin.act('/ops/users/usr_amira/disable')).status, 303);
   assert.deepEqual(await phones(), []);
+  assert.equal(await h.stores.auth.sessions.count({ userId: 'usr_amira' }), 0);
   assert.equal((await phoneSignIn(h, thirdId, third)).json.error.reason, 'device_invalid');
   assert.deepEqual((await audit('system.client.devices_removed')).map((entry) => entry.detail.why), ['user disabled', 'revoked by ops']);
+  // RE-ENABLING removes phones again: one that was somehow still registered does not come back with the person.
+  const stray = testPhone();
+  assert.equal(await h.stores.devices.add({ id: 'dev_strayLeftBehind000000000', userId: 'usr_amira', publicKey: stray.publicKey, name: 'Left behind', platform: 'ios', createdAt: h.clock.now, lastUsedAt: null }, 3), 'added');
+  const second = await staff('second.admin@globalconnect.example');
+  await fourEyes(admin, second, '/ops/users/usr_amira/enable');
+  assert.equal((await h.stores.directory.getUser('usr_amira'))?.disabledAt ?? null, null);
+  assert.deepEqual(await phones(), []);
+  assert.equal((await phoneSignIn(h, 'dev_strayLeftBehind000000000', stray)).json.error.reason, 'device_invalid');
+  assert.equal((await audit('system.client.devices_removed'))[0]?.detail.why, 'account re-enabled');
   // With the feature off and no phones, the card is not on the page at all.
   await h.close();
   h = await harness();
   const plain = await staff();
   assert.doesNotMatch((await plain.browser.get('/ops/users/usr_amira')).body, /Phones with biometric sign-in/);
+  // SWITCHED OFF WITH A PHONE STILL REGISTERED (from when it was on): staff see it, are told it cannot be used, and can still remove it.
+  const old = testPhone();
+  assert.equal(await h.stores.devices.add({ id: 'dev_fromWhenItWasOn000000000', userId: 'usr_amira', publicKey: old.publicKey, name: 'From before', platform: 'android', createdAt: h.clock.now, lastUsedAt: null }, 3), 'added');
+  const off = (await plain.browser.get('/ops/users/usr_amira')).body;
+  assert.match(off, /<h2>Phones with biometric sign-in<\/h2>[^]*<td>From before<\/td><td>Android<\/td>[^]*Biometric sign-in is switched off on this server \(DEVICE_KEYS\): these phones cannot be used, and can still be removed here\./);
+  assert.equal((await plain.act('/ops/users/usr_amira/devices/remove', { phone: deviceRef('dev_fromWhenItWasOn000000000') })).status, 303);
+  assert.deepEqual(await h.stores.devices.listFor('usr_amira'), []);
 });

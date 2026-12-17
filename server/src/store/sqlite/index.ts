@@ -295,7 +295,7 @@ export function createSqliteStores(options: SqliteOptions): SqliteStores {
     revenue,
     mail,
     payments: new SqlHeldPayments(db, directory, audit),
-    devices: new SqlDeviceKeys(db, { sessions, stepUps, challenges: deviceChallenges }, audit),
+    devices: new SqlDeviceKeys(db, { sessions, stepUps, challenges: deviceChallenges }, directory, audit),
     directory,
     auth: { activations, challenges, sessions, stepUps, attempts, passwordResets, authenticatorResets, deviceChallenges },
     ops: { users: opsUsers, activations: opsActivations, challenges: opsChallenges, sessions: opsSessions, attempts: opsAttempts, approvals, confirmations, passwordResets: opsPasswordResets, actingNow: (userId, sessionKey) => ({ user: opsUsers.getNow(userId), session: sessionKey !== null && opsSessions.getNow(sessionKey) !== null }) },
