@@ -10,6 +10,7 @@
  */
 import type {
   ActivationRecord,
+  DeviceChallengeRecord,
   ApprovalRecord,
   AttemptRecord,
   CompanyRecord,
@@ -34,6 +35,7 @@ import type {
 } from '../types';
 import { SqlAuditLog, type AuditCheckpoint, type AuditOptions, type AuditVerification } from './audit';
 import { Db } from './db';
+import { SqlDeviceKeys } from './devices';
 import { SqlDirectory, SqlOpsDirectory } from './directory';
 import { canonicalJson } from '@/api/canonical';
 
@@ -257,6 +259,7 @@ export function createSqliteStores(options: SqliteOptions): SqliteStores {
   const opsSessions = new SqlTable<OpsSessionRecord>(db, 'ops_sessions', { indexed: ['userId'] });
   const stepUps = new SqlTable<StepUpRecord>(db, 'step_ups', { indexed: ['userId', 'sessionId'] });
   const attempts = new SqlTable<AttemptRecord>(db, 'attempts', { indexed: ['subject'] });
+  const deviceChallenges = new SqlTable<DeviceChallengeRecord>(db, 'device_challenges', { indexed: ['userId', 'deviceId'] });
   const opsAttempts = new SqlTable<AttemptRecord>(db, 'ops_attempts', { indexed: ['subject'] });
   const approvals = new SqlTable<ApprovalRecord>(db, 'ops_approvals', { indexed: ['status'], audit });
   const confirmations = new SqlTable<{ expiresAt: number }>(db, 'ops_confirmations');
@@ -292,8 +295,9 @@ export function createSqliteStores(options: SqliteOptions): SqliteStores {
     revenue,
     mail,
     payments: new SqlHeldPayments(db, directory, audit),
+    devices: new SqlDeviceKeys(db, { sessions, stepUps, challenges: deviceChallenges }, audit),
     directory,
-    auth: { activations, challenges, sessions, stepUps, attempts, passwordResets, authenticatorResets },
+    auth: { activations, challenges, sessions, stepUps, attempts, passwordResets, authenticatorResets, deviceChallenges },
     ops: { users: opsUsers, activations: opsActivations, challenges: opsChallenges, sessions: opsSessions, attempts: opsAttempts, approvals, confirmations, passwordResets: opsPasswordResets, actingNow: (userId, sessionKey) => ({ user: opsUsers.getNow(userId), session: sessionKey !== null && opsSessions.getNow(sessionKey) !== null }) },
     audit,
     providerKeys,

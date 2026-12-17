@@ -26,6 +26,7 @@ import { ConsoleOutbox, maskEmail, type Mailer } from '../mailer';
 import { MailQueue, mailedDetail } from '../mail/queue';
 import { activationMail } from '../mail/templates';
 import { SecurityNotices } from '../notify/security';
+import { DeviceKeys } from '../auth/devices';
 import { AuthenticatorResets } from '../auth/authenticatorResets';
 import { assertAmount } from '../money';
 import { networkOf, sourceOf } from '../net';
@@ -101,6 +102,9 @@ const MAY: Record<StepUpAction, UserRole[]> = {
   'payment.reject': ['approver', 'admin'],
   // Its creator, or an administrator of the company (checked against the payment itself).
   'payment.cancel': ['creator', 'admin'],
+  // A person's own phones: anybody may register or remove their own.
+  'device.enrol': ['creator', 'approver', 'admin'],
+  'device.remove': ['creator', 'approver', 'admin'],
 };
 
 /**
@@ -302,7 +306,9 @@ export async function buildApp(deps: AppDeps) {
   const rates = new ClientRates(deps.stores, config, now, deps.maxHeldQuotes ?? MAX_HELD_QUOTES);
   opsAuth.attach(mail, notices);
   const authenticatorResets = new AuthenticatorResets(deps.stores, auth, mail, notices, config.authenticatorResetDelayMs, now, { secret: config.serverSecret, appUrl: config.appUrl });
-  const stepUpActions: StepUpAction[] = config.stepUpConversions ? [...BASE_STEP_UP, 'conversion.book'] : BASE_STEP_UP;
+  // (Registering or removing a phone always takes a fresh check, when the feature is on at all.)
+  const stepUpActions: StepUpAction[] = [...BASE_STEP_UP, ...(config.stepUpConversions ? (['conversion.book'] as const) : []), ...(config.deviceKeys ? (['device.enrol', 'device.remove'] as const) : [])];
+  const devices = new DeviceKeys(deps.stores, config, auth, now);
 
   const app = Fastify({
     // The proxies' own addresses (preferred), or a number of hops counted back from the connection: never "trust whatever
@@ -513,7 +519,7 @@ export async function buildApp(deps: AppDeps) {
     company: { id: context.company.id, name: context.company.name },
     role: context.role,
     // Approvals are available wherever this server holds the company's payments, whatever its provider can do.
-    capabilities: { ...(await providerOf(context)).capabilities, paymentApprovals: (await providerOf(context)).capabilities.paymentApprovals || held.holds(context.company) },
+    capabilities: { ...(await providerOf(context)).capabilities, paymentApprovals: (await providerOf(context)).capabilities.paymentApprovals || held.holds(context.company), deviceKeys: config.deviceKeys },
     stepUpActions,
   });
 
@@ -632,9 +638,62 @@ export async function buildApp(deps: AppDeps) {
         const context = await companyOf(request);
         const body = request.body as { payload?: unknown } | null;
         const action = field<StepUpAction>(body, 'action', schemas.stepUpAction);
+        // With DEVICE_KEYS off there is no such action.
+        if (!config.deviceKeys && action.startsWith('device.')) throw new ApiError('validation', { fields: ['action'] });
         if (!MAY[action].includes(context.role)) throw new ApiError('forbidden');
         return auth.grantStepUp(context, action, body?.payload ?? null, field(body, 'code', text(16)), request.ip);
       });
+
+      // --- Biometric sign-in with a key held in the phone (auth/devices.ts) -----
+      // DEVICE_KEYS=off (the default): NONE of these routes exists. A request for one is answered exactly as a
+      // request for any address this server has never had.
+      if (config.deviceKeys) {
+        const signedInAs = async (signedIn: Awaited<ReturnType<typeof devices.signIn>>) => ({
+          token: signedIn.token,
+          user: signedIn.user,
+          companies: signedIn.companies,
+          session: signedIn.context.company && signedIn.context.role ? await sessionView(signedIn.context as CompanyContext) : null,
+        });
+        // Signing in: no session yet.
+        api.post('/auth/device/challenge', { preHandler: limitAttempts }, async (request) => devices.signInChallenge(field(request.body, 'deviceId', text(80))));
+        api.post('/auth/device/verify', { preHandler: limitAttempts }, async (request) =>
+          signedInAs(await devices.signIn(field(request.body, 'challengeId', text(128)), field(request.body, 'signature', text(200)), request.ip, String(request.headers['user-agent'] ?? ''))),
+        );
+        // A step-up by signature instead of by code.
+        api.post('/step-up/device/challenge', { preHandler: limitAttempts }, async (request) => {
+          const context = await companyOf(request);
+          const body = request.body as { payload?: unknown } | null;
+          const action = field<StepUpAction>(body, 'action', schemas.stepUpAction);
+          if (!MAY[action].includes(context.role)) throw new ApiError('forbidden');
+          return devices.stepUpChallenge(context, action, body?.payload ?? null, field(body, 'deviceId', text(80)));
+        });
+        api.post('/step-up/device', { preHandler: limitAttempts }, async (request) =>
+          devices.stepUp(await companyOf(request), field(request.body, 'challengeId', text(128)), field(request.body, 'signature', text(200)), request.ip),
+        );
+        // The person's own phones.
+        api.get('/account/devices', async (request) => ({ items: await devices.list(await companyOf(request)), max: config.deviceKeysMax }));
+        api.post('/account/devices', { preHandler: limitAttempts }, async (request) => {
+          const context = await companyOf(request);
+          const input = {
+            publicKey: field(request.body, 'publicKey', text(64)),
+            name: field(request.body, 'name', text(200)),
+            platform: field(request.body, 'platform', z.enum(['ios', 'android'])),
+          };
+          const proof = field(request.body, 'proof', text(200));
+          const token = header(request, 'x-step-up-token');
+          // A fresh check for EXACTLY this registration, spent here.
+          const grant = await auth.consumeStepUp(context, token, 'device.enrol', input);
+          return devices.enrol(context, { ...input, proof }, token as string, grant.deviceId !== undefined, request.ip);
+        });
+        api.post('/account/devices/:id/remove', { preHandler: limitAttempts }, async (request) => {
+          const context = await companyOf(request);
+          const { id } = request.params as { id: string };
+          if (!/^dev_[A-Za-z0-9_-]{8,64}$/.test(id)) throw new ApiError('not_found');
+          await auth.consumeStepUp(context, header(request, 'x-step-up-token'), 'device.remove', { deviceId: id });
+          await devices.remove(context, id, request.ip);
+          return { ok: true };
+        });
+      }
 
       // --- Account data, always for the session's company ---------------------
       api.get('/company', async (request) => {
@@ -986,5 +1045,5 @@ export async function buildApp(deps: AppDeps) {
   }
 
   // Returned as a pair: a Fastify instance is itself awaitable, so it must not be the async result.
-  return { app, admin, auth, opsAuth, opsRoutes, held, mail, notices, authenticatorResets, rates, notifier, paymentNotes, conversionNotes, alerts };
+  return { app, admin, auth, devices, opsAuth, opsRoutes, held, mail, notices, authenticatorResets, rates, notifier, paymentNotes, conversionNotes, alerts };
 }

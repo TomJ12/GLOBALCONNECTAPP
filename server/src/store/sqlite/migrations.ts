@@ -176,4 +176,15 @@ CREATE INDEX held_payments_status_at ON held_payments (json_extract(data, '$.sta
   `
 CREATE INDEX fx_revenue_untold ON fx_revenue (json_extract(data, '$.untold'));
 `,
+  // 12: phones registered for biometric sign-in (the PUBLIC half of each phone's key; nothing secret), and the
+  // single-use questions put to them. A key can be registered once, whoever asks.
+  `
+CREATE TABLE device_keys (key TEXT PRIMARY KEY, data TEXT NOT NULL) STRICT;
+CREATE INDEX device_keys_user ON device_keys (json_extract(data, '$.userId'));
+CREATE UNIQUE INDEX device_keys_public_key ON device_keys (json_extract(data, '$.publicKey'));
+CREATE TABLE device_challenges (key TEXT PRIMARY KEY, data TEXT NOT NULL) STRICT;
+CREATE INDEX device_challenges_user ON device_challenges (json_extract(data, '$.userId'));
+CREATE INDEX device_challenges_device ON device_challenges (json_extract(data, '$.deviceId'));
+CREATE INDEX step_ups_device ON step_ups (json_extract(data, '$.deviceId'));
+`,
 ];

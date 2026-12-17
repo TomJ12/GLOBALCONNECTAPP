@@ -203,6 +203,62 @@ export interface StepUpRecord {
   action: StepUpAction;
   payloadHash: string;
   expiresAt: number;
+  /** Set when the permission was given for a signature from a registered phone (not an authenticator code): which one. */
+  deviceId?: string;
+}
+
+/**
+ * A PHONE registered for biometric sign-in: the PUBLIC half of a key pair whose private half stays in that phone's
+ * secure hardware and can be used only after its owner's face or fingerprint. Nothing here is secret.
+ */
+export interface DeviceRecord {
+  id: string;
+  userId: string;
+  /** P-256, compressed (33 bytes), base64url. */
+  publicKey: string;
+  /** What its owner called it ("Amira's iPhone"). Plain text, shown back to them and to staff. */
+  name: string;
+  platform: 'ios' | 'android';
+  createdAt: number;
+  lastUsedAt: number | null;
+}
+
+/**
+ * A question put to one registered phone, to be answered with a signature. Random, single-use, short-lived, and
+ * bound to everything it is for: the person, the phone, the purpose and, for a step-up, the session, the company,
+ * the action and the exact payload. Keyed by the hash of its id.
+ */
+export interface DeviceChallengeRecord {
+  userId: string;
+  deviceId: string;
+  purpose: 'sign_in' | 'step_up';
+  /** The exact text the phone signs (it names all of the above). */
+  message: string;
+  expiresAt: number;
+  sessionId?: string;
+  companyId?: string | null;
+  action?: StepUpAction;
+  payloadHash?: string;
+}
+
+/**
+ * The registered phones. Everything that decides something is ONE transaction: the limit is counted where the
+ * phone is added; a sign-in or a step-up by a phone checks that the phone is still registered in the transaction
+ * that writes the session or the permission, so a phone removed a moment earlier gets nothing.
+ */
+export interface DeviceRegistry {
+  /** `limit`: the person already has `max` phones. `duplicate`: that key is registered already (to anybody). */
+  add(record: DeviceRecord, max: number, audit?: AuditWith<DeviceRecord>): Promise<'added' | 'limit' | 'duplicate'>;
+  get(id: string): Promise<DeviceRecord | null>;
+  listFor(userId: string): Promise<DeviceRecord[]>;
+  /** Removes one phone of this person, with the questions put to it and the permissions it gave. Null: it was not theirs, or not there. */
+  remove(id: string, userId: string, audit?: AuditWith<DeviceRecord>): Promise<DeviceRecord | null>;
+  /** Removes every phone of this person. Returns those removed. */
+  removeAll(userId: string, audit?: AuditWith<DeviceRecord[]>): Promise<DeviceRecord[]>;
+  /** In one transaction: the phone is still this person's, it is marked as used, and the session is written. False: no session. */
+  signIn(deviceId: string, userId: string, at: number, sessionKey: string, session: SessionRecord): Promise<boolean>;
+  /** In one transaction: the phone is still this person's, the session it acts in still exists, and the permission is written. False: no permission. */
+  stepUp(deviceId: string, userId: string, at: number, sessionKey: string, grantKey: string, grant: StepUpRecord): Promise<boolean>;
 }
 
 export interface AttemptRecord {
@@ -257,6 +313,7 @@ export interface AuthStore {
   attempts: Table<AttemptRecord>;
   passwordResets: Table<PasswordResetRecord>;
   authenticatorResets: Table<AuthenticatorResetRecord>;
+  deviceChallenges: Table<DeviceChallengeRecord>;
 }
 
 // --- Operations staff: a separate account table and separate session tables ---
@@ -721,6 +778,7 @@ export interface Stores {
   revenue: Table<RevenueRecord>;
   mail: Table<MailRecord>;
   payments: HeldPaymentStore;
+  devices: DeviceRegistry;
   directory: Directory;
   auth: AuthStore;
   ops: OpsStore;

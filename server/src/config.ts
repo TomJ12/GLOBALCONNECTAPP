@@ -58,6 +58,12 @@ export interface Config {
   alertCheckMs: number;
   /** Most rate alerts one person can have (ALERTS_PER_USER, default 20). */
   alertsPerUser: number;
+  /** DEVICE_KEYS: biometric sign-in with a key held in the phone. Off: the server has no such routes and the app does not offer it. */
+  deviceKeys: boolean;
+  /** Most phones one person can register. */
+  deviceKeysMax: number;
+  /** How long a question put to a phone can be answered. */
+  deviceChallengeTtlMs: number;
   /** How long before a held payment expires its creator and approvers are told (PAYMENT_EXPIRY_WARNING_HOURS, default 6; 0 = never). */
   paymentExpiryWarningMs: number;
   /** Most notifications one person is sent in an hour (NOTIFICATIONS_PER_USER_PER_HOUR, default 60). */
@@ -235,6 +241,13 @@ function isPrivateAddress(url: string, env: Env): boolean {
   return Boolean(env.CODESPACE_NAME) && host.startsWith(`${env.CODESPACE_NAME?.toLowerCase()}-`) && host.endsWith(`.${forwarding}`);
 }
 
+/** DEVICE_KEYS is `off` (the default) or `on`. Anything else stops the server: a mistyped "On " must not quietly mean off, or on. */
+function deviceKeysSetting(value: string | undefined): boolean {
+  if (value === undefined || value === '' || value === 'off') return false;
+  if (value === 'on') return true;
+  throw new Error('DEVICE_KEYS must be "on" or "off" (the default).');
+}
+
 export function loadConfig(env: Env = process.env): Config {
   if (env.APP_ENV !== undefined && env.APP_ENV !== 'development' && env.APP_ENV !== 'production') {
     throw new Error('APP_ENV must be "development" or "production" (the default).');
@@ -381,6 +394,9 @@ export function loadConfig(env: Env = process.env): Config {
   return {
     alertCheckMs: numberOf('ALERT_CHECK_SECONDS', 60, 5, 3600) * 1000,
     alertsPerUser: numberOf('ALERTS_PER_USER', 20, 1, 200),
+    deviceKeys: deviceKeysSetting(env.DEVICE_KEYS),
+    deviceKeysMax: numberOf('DEVICE_KEYS_MAX', 3, 1, 10),
+    deviceChallengeTtlMs: numberOf('DEVICE_CHALLENGE_SECONDS', 60, 15, 300) * 1000,
     paymentExpiryWarningMs: Math.round(numberOf('PAYMENT_EXPIRY_WARNING_HOURS', 6, 0, 24 * 30, false) * 60 * 60_000),
     notificationsPerUserPerHour: numberOf('NOTIFICATIONS_PER_USER_PER_HOUR', 60, 1, 1000),
     marginAppliedBy,

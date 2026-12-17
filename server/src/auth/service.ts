@@ -36,7 +36,7 @@ import {
   verifyPassword,
 } from '../crypto';
 import { ApiError } from '../errors';
-import type { AuditParty, CompanyRecord, SessionRecord, Stores, UserRecord } from '../store/types';
+import type { AuditParty, CompanyRecord, SessionRecord, StepUpRecord, Stores, UserRecord } from '../store/types';
 import { isKnownSource, Lockout, withKnownSource, type Attempt, type LockScope } from './lockout';
 import type { MailQueue } from '../mail/queue';
 import { claimResetLink, endResetLinks, holdResetLink, isLiveResetLink, releaseResetLink, resetLinkSent } from './resetLedger';
@@ -112,7 +112,7 @@ export class AuthService {
     mail.onSent(RESET_REF, (ref, sentAt) => resetLinkSent(this.stores.auth.passwordResets, ref.slice(RESET_REF.length), sentAt, PASSWORD_RESET_TTL_MS));
     this.notices = notices;
   }
-  private async notice(user: UserRecord, kind: SecurityNotice, extra: { until?: number } = {}): Promise<void> {
+  async notice(user: UserRecord, kind: SecurityNotice, extra: { until?: number; about?: string } = {}): Promise<void> {
     await this.notices?.send({ id: user.id, email: user.email, name: user.name }, 'client', kind, extra);
   }
   /** Work started by a request and finished after its answer (so that the answer's timing says nothing). Tests wait for it with `settle`. */
@@ -132,6 +132,27 @@ export class AuthService {
 
   private async begin(scope: LockScope, subject: string, source: string, trusted = false): Promise<Attempt> {
     return this.lockout.begin(scope, subject, source, trusted);
+  }
+
+  // --- For a signature from a registered phone (auth/devices.ts): the SAME counters as wrong codes ------------
+
+  /** Counts one attempt against this person's sign-in codes (`code`) or step-up codes (`stepup`), before anything is checked. Throws while a lock runs. */
+  countAttempt(scope: 'code' | 'stepup', user: UserRecord, source: string): Promise<Attempt> {
+    return this.begin(scope, `user:${user.id}`, source, isKnownSource(user, source));
+  }
+  /** The attempt was good. */
+  attemptPassed(attempt: Attempt): Promise<void> {
+    return this.lockout.succeed(attempt);
+  }
+  /** The attempt was not a guess (the phone was removed meanwhile, say): its own count is taken back, and nothing else. */
+  attemptForgiven(attempt: Attempt): Promise<void> {
+    return this.lockout.forgive(attempt);
+  }
+  /** The attempt was wrong. If it is the one that started a lock, that is recorded and the owner told. */
+  async attemptFailed(attempt: Attempt, user: UserRecord, scope: 'code' | 'stepup', source: string): Promise<void> {
+    if (!attempt.locked) return;
+    await this.record('client.lockout', 'failure', partyOf(user), source, { guarded: scope });
+    await this.notice(user, 'account_locked');
   }
 
   // --- Invitations and activation ---------------------------------------------
@@ -341,15 +362,22 @@ export class AuthService {
     }
     // One challenge makes one session.
     if (!(await this.stores.auth.challenges.take(challengeKey))) throw new ApiError('validation', { reason: 'challenge_expired' });
-    // A full sign-in (password and code) from here: remember the network. If the account has been used before and
-    // never from this network, its owner is told.
-    const newNetwork = (user.knownSources ?? []).length > 0 && !isKnownSource(user, source);
-    user = (await this.stores.directory.updateUser(user.id, (current) => ({ ...current, lastSignInAt: this.now(), knownSources: withKnownSource(current.knownSources, source) }))) ?? user;
-    await this.record('client.sign_in', 'success', partyOf(user), source, { method, ...(newNetwork ? { network: 'new' } : {}) });
-    if (newNetwork) await this.notice(user, 'new_network_sign_in');
+    const opened = await this.openSession(user, source, agent, { method }, null);
     // The real owner is here, with the credentials a pending authenticator reset would have thrown away: it is cancelled.
-    await this.cancelAuthenticatorResets(user, 'signed in', source);
+    await this.cancelAuthenticatorResets(opened.context.user, 'signed in', source);
+    return opened;
+  }
 
+  /**
+   * A full sign-in has just been proved (password and code; or a registered phone and the biometric that unlocks
+   * its key): the network is remembered, the sign-in recorded and a session made. `write`: how the session is
+   * stored. A phone's sign-in writes it in the transaction that checks the phone is still registered, and returns
+   * false if it is not; then nobody is signed in (null).
+   */
+  async openSession(found: UserRecord, source: string, agent: string, detail: Record<string, string>, write: null): Promise<SignedIn>;
+  async openSession(found: UserRecord, source: string, agent: string, detail: Record<string, string>, write: (sessionKey: string, session: SessionRecord) => Promise<boolean>): Promise<SignedIn | null>;
+  async openSession(found: UserRecord, source: string, agent: string, detail: Record<string, string>, write: ((sessionKey: string, session: SessionRecord) => Promise<boolean>) | null): Promise<SignedIn | null> {
+    let user = found;
     const companies = await this.companiesOf(user.id);
     const token = randomToken();
     const tokenHash = sha256(token);
@@ -362,7 +390,15 @@ export class AuthService {
       lastSeenAt: this.now(),
       agent: agentFamily(agent),
     };
-    await this.stores.auth.sessions.put(tokenHash, session);
+    if (write) {
+      if (!(await write(tokenHash, session))) return null;
+    } else await this.stores.auth.sessions.put(tokenHash, session);
+    // A full sign-in from here: remember the network. If the account has been used before and never from this
+    // network, its owner is told.
+    const newNetwork = (user.knownSources ?? []).length > 0 && !isKnownSource(user, source);
+    user = (await this.stores.directory.updateUser(user.id, (current) => ({ ...current, lastSignInAt: this.now(), knownSources: withKnownSource(current.knownSources, source) }))) ?? user;
+    await this.record('client.sign_in', 'success', partyOf(user), source, { ...detail, ...(newNetwork ? { network: 'new' } : {}) });
+    if (newNetwork) await this.notice(user, 'new_network_sign_in');
     return {
       token,
       user: { id: user.id, email: user.email, displayName: user.name },
@@ -460,6 +496,18 @@ export class AuthService {
     return total;
   }
 
+  /**
+   * Biometric sign-in is turned off on EVERY phone of this person (their registered keys are deleted, with the
+   * questions put to them and the permissions they gave), on record, and the person is told. Called whenever
+   * the account's credentials are reset or all its sessions are ended; always BEFORE the sessions are ended.
+   */
+  async removeDevices(user: UserRecord, why: string, source = ''): Promise<number> {
+    const at = this.now();
+    const removed = await this.stores.devices.removeAll(user.id, (records) => ({ at, actor: { type: 'system', id: null, label: 'device keys' }, target: partyOf(user), action: 'system.client.devices_removed', outcome: 'success', source, detail: { why, devices: String(records.length) } }));
+    if (removed.length > 0) await this.notice(user, 'devices_removed', { about: why });
+    return removed.length;
+  }
+
   private subjectsOf(user: UserRecord): string[] {
     return [`email:${user.email}`, `user:${user.id}`];
   }
@@ -482,6 +530,8 @@ export class AuthService {
     if (!user) throw new ApiError('not_found');
     await this.stores.auth.activations.deleteWhere({ userId });
     await this.unlock(user);
+    // Its phones go BEFORE its sessions: a phone signing in at this moment is either refused, or its session is ended below.
+    await this.removeDevices(user, 'credentials reset');
     return this.revokeAllSessions(userId);
   }
 
@@ -578,6 +628,8 @@ export class AuthService {
     const saved = await this.stores.directory.updateUser(user.id, (current) => (current.activatedAt === null || current.disabledAt || current.totpSecret !== verified.totpSecret ? null : { ...current, passwordHash }));
     if (!saved) throw new ApiError('validation', { reason: 'reset_invalid' });
     await endResetLinks(this.stores.auth.passwordResets, user.id);
+    // Its phones go BEFORE its sessions: a phone signing in at this moment is either refused, or its session is ended below.
+    await this.removeDevices(saved, 'password reset', source);
     const sessions = await this.revokeAllSessions(user.id);
     await this.lockout.unlock([`email:${user.email}`]);
     await this.record('client.password_reset', 'success', partyOf(user), source, { method, sessionsEnded: String(sessions) });
@@ -715,7 +767,7 @@ export class AuthService {
   }
 
   /** Spends the permission. A token is destroyed the first time it is presented, whether or not it fits. */
-  async consumeStepUp(context: SessionContext, token: string | undefined, action: StepUpAction, payload: unknown): Promise<void> {
+  async consumeStepUp(context: SessionContext, token: string | undefined, action: StepUpAction, payload: unknown): Promise<StepUpRecord> {
     if (!token) throw new ApiError('forbidden', { reason: 'step_up_required' });
     // Atomic read-and-delete: two requests carrying the same token cannot both get it.
     const record = await this.stores.auth.stepUps.take(sha256(token));
@@ -728,5 +780,6 @@ export class AuthService {
       record.action === action &&
       record.payloadHash === sha256(canonicalJson(payload));
     if (!valid) throw new ApiError('forbidden', { reason: 'step_up_invalid' });
+    return record;
   }
 }

@@ -130,6 +130,7 @@ export async function harness(overrides: Partial<Config> = {}, directory: Direct
   if (options.storeLatency) {
     stores.directory = withLatency(stores.directory, options.storeHook);
     stores.payments = withLatency(stores.payments, options.storeHook);
+    stores.devices = withLatency(stores.devices, options.storeHook);
     stores.ops.users = withLatency(stores.ops.users, options.storeHook);
     for (const group of [stores.auth, stores.ops] as unknown as Record<string, object>[]) {
       for (const name of Object.keys(group)) if (name !== 'users') group[name] = withLatency(group[name] as object, options.storeHook);

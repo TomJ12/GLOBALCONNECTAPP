@@ -69,6 +69,10 @@ export const SECURITY_NOTICES = {
   company_access_removed: (data: { about?: string }) => [`Global Connect staff removed a person from a company you administer: ${typed(data.about, 300)}.`, 'If you did not ask for this, tell Global Connect at once.'],
   company_role_changed: (data: { about?: string }) => [`Global Connect staff changed a person’s role in a company you administer: ${typed(data.about, 300)}.`, 'If you did not ask for this, tell Global Connect at once.'],
   company_person_enabled: (data: { about?: string }) => [`Global Connect staff re-enabled the account of a person in a company you administer: ${typed(data.about, 300)}. They can sign in again with the password and authenticator they had before.`, 'If you did not ask for this, tell Global Connect at once.'],
+  // Biometric sign-in on a phone. `about`: the name its owner gave the phone (typed text, made plain). No identifier of the phone or its key.
+  device_added: (data: { about?: string }) => [`Biometric sign-in was turned on for a new phone: ${typed(data.about, 80)}.`, 'If this was not you, sign in with your password, remove the phone under Settings, and tell Global Connect at once.'],
+  device_removed: (data: { about?: string }) => [`Biometric sign-in was turned off for a phone: ${typed(data.about, 80)}. That phone now needs your password and a code from your authenticator app to sign in.`],
+  devices_removed: (data: { about?: string }) => [`Biometric sign-in was turned off on every phone it was set up on (${typed(data.about, 80)}). To use it again, sign in with your password and a code from your authenticator app and turn it on in Settings.`],
   // To the person themselves, when staff give, change or take away their access to a company.
   own_company_access: (data: { about?: string }) => [`Global Connect staff changed your access to a company: ${typed(data.about, 300)}.`, 'If you did not expect this, tell Global Connect at once.'],
 } satisfies Record<string, (data: { until?: number; delayMs?: number; about?: string }) => string[]>;

@@ -71,6 +71,10 @@ export class SqlTable<T extends object> implements Table<T> {
     return found ? this.decode(key, found.data) : null;
   }
   async put(key: string, value: T): Promise<void> {
+    this.putNow(key, value);
+  }
+  /** The same write, synchronously: for a write made inside a transaction that is already open. */
+  putNow(key: string, value: T): void {
     this.db.run(`INSERT INTO ${this.name} (key, data) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET data = excluded.data`, key, this.encode(key, value));
   }
   async delete(key: string): Promise<void> {

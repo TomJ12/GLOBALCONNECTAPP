@@ -894,7 +894,10 @@ export async function registerOps(app: FastifyInstance, deps: OpsDeps): Promise<
         return user;
       };
       /** Ends a client's sessions and records that it happened. */
-      const revokeClientSessions = async (actor: OpsUserRecord, user: UserRecord, source: string, why: string): Promise<number> => {
+      const revokeClientSessions = async (actor: OpsUserRecord, user: UserRecord, source: string, why: string, everywhere = false): Promise<number> => {
+        // "Signed out everywhere" (and a disabled account) also turns biometric sign-in off on every phone: the phones
+        // go BEFORE the sessions, so a phone signing in at this moment is refused or has its session ended here.
+        if (everywhere) await auth.removeDevices(user, why, source);
         const total = await auth.revokeAllSessions(user.id);
         await append(opsParty(actor), 'client.session_revoked', 'success', clientParty(user), source, { sessions: String(total), why });
         return total;
@@ -1872,6 +1875,8 @@ ${mismatched.length > 0 ? h`<div class="card"><h2>Booked WITHOUT the client’s 
         const nameOf = (companyId: string) => companies.find((company) => company.id === companyId)?.name ?? companyId;
         const free = companies.filter((company) => !company.deactivatedAt && !memberships.some((item) => item.companyId === company.id));
         const pendingReset = (await authenticatorResets.waitingWithWarning()).find((item) => item.userId === user.id);
+        // Names and dates only: the console never shows a key or anything that identifies the phone itself.
+        const phones = await stores.devices.listFor(user.id);
         const pendingResetCard = pendingReset
           ? h`<div class="card"><h2>Authenticator reset waiting</h2><p class="warn">Approved by ${pendingReset.approvedBy} on ${when(pendingReset.approvedAt)}. Nothing has changed yet. ${pendingReset.warning === 'sent' ? h`The warning reached the mail server on ${when(pendingReset.warnedAt ?? null)}; it takes effect on ${when(pendingReset.dueAt)}` : h`<strong>The warning to the client has NOT been delivered yet (${DELIVERY_WORDS[pendingReset.warning as keyof typeof DELIVERY_WORDS] ?? pendingReset.warning}).</strong> The delay does not start until it has been, so this will not take effect before then`} unless this person signs in with their current credentials first, or an ops admin cancels it.</p>${ctx.user.role === 'ops_admin' || pendingReset.requestedBy === ctx.user.email || pendingReset.approvedBy === ctx.user.email ? form(ctx, `/ops/authenticator-resets/${pendingReset.id}/cancel`, h``, 'Cancel reset') : ''}</div>`
           : '';
@@ -1892,6 +1897,17 @@ ${mismatched.length > 0 ? h`<div class="card"><h2>Booked WITHOUT the client’s 
             }
 ${locked && h`<div class="card"><h2>Unlock</h2><p class="muted">Clears the failed-attempt count so the person can try again now.</p>${form(ctx, `${base}/unlock`, h``, 'Unlock account')}</div>`}
 <div class="card"><h2>Sessions</h2>${form(ctx, `${base}/revoke-sessions`, h``, 'Revoke all sessions')}</div>
+${
+              config.deviceKeys || phones.length > 0
+                ? h`<div class="card"><h2>Phones with biometric sign-in</h2>${
+                    phones.length === 0
+                      ? h`<p class="muted">None. The person turns this on themselves, in the app, with their authenticator code.</p>`
+                      : h`<table><tr><th>Name</th><th>Platform</th><th>Added</th><th>Last used</th><th></th></tr>${phones.map(
+                          (phone) => h`<tr><td>${phone.name}</td><td>${phone.platform === 'ios' ? 'iPhone' : 'Android'}</td><td>${when(phone.createdAt)}</td><td>${when(phone.lastUsedAt)}</td><td>${form(ctx, `${base}/devices/remove`, h`<input type="hidden" name="deviceId" value="${phone.id}">`, 'Remove', { danger: true })}</td></tr>`,
+                        )}</table><p class="muted">Removing a phone turns biometric sign-in off on it. “Revoke all sessions”, disabling the person and an authenticator reset remove every phone.</p>`
+                  }</div>`
+                : ''
+            }
 <div class="card"><h2>Notifications</h2><dl><dt>In the app</dt><dd>${String(notes.total)} kept, ${String(notes.unread)} unread${notes.latestAt !== null ? h` (the latest ${when(notes.latestAt)})` : ''}</dd><dt>Also by email</dt><dd>Rate alerts: ${notes.email.rates ? 'on' : 'off'}. Payments to approve: ${notes.email.approvals ? 'on' : 'off'}. Their own payments: ${notes.email.payments ? 'on' : 'off'}. Security notices: always on.</dd><dt>Rate alerts</dt><dd>${String(alertCounts.active)} on, ${String(alertCounts.triggered)} fired, ${String(alertCounts.paused)} paused</dd></dl><p class="muted">What a notification or an alert says is never shown to staff. Only the person can change these choices, in the app.</p></div>
 <div class="card"><h2>${user.disabledAt ? 'Re-enable' : 'Disable'}</h2><p class="muted">A disabled person cannot sign in. Disabling ends every session at once. Re-enabling gives back the old password and authenticator${config.fourEyes ? ', so it needs a second staff member' : ''}.</p>${
               user.disabledAt ? form(ctx, `${base}/enable`, h``, 'Re-enable user', { request: true }) : form(ctx, `${base}/disable`, h``, 'Disable user', { danger: true })
@@ -1954,6 +1970,29 @@ ${locked && h`<div class="card"><h2>Unlock</h2><p class="muted">Clears the faile
           const told = await tellCompanyAdmins('company_access_removed', user, [company.id], source, token, params.was || null);
           await tellPerson(user, `your access to ${company.name}${params.was ? ` (${params.was})` : ''} was removed`, token);
           return { target: clientParty(user), detail: { company: company.id }, redirect: `/ops/users/${user.id}?done=saved`, ...(told === 0 ? { note: NOBODY_TOLD } : {}) };
+        },
+      });
+      // A phone registered for biometric sign-in, removed by staff (a lost or stolen phone reported by the client).
+      // It takes access away, so one member of staff is enough in either mode; it asks for their password, is
+      // reported to oversight, and the client is told. The removal and its record are one transaction.
+      action('/users/:id/devices/remove', {
+        name: 'client.device.remove',
+        danger: true,
+        oversight: true,
+        password: true,
+        async prepare({ form: input, params, aim }) {
+          const user = await clientOf(params.id);
+          aim(clientParty(user));
+          const device = (await stores.devices.listFor(user.id)).find((item) => item.id === text(input, 'deviceId'));
+          if (!device) throw new OpsError('That phone is no longer registered for this person.', 409, 'not_found');
+          return { params: { id: user.id, deviceId: device.id, name: device.name }, summary: `Turn off biometric sign-in on the phone “${device.name}” of client ${user.name} <${user.email}>`, warnings: ['That phone will need the password and an authenticator code to sign in. Their other phones, their password and their authenticator are not changed. They are told by email.'] };
+        },
+        async apply(params, { record }) {
+          const user = await clientOf(params.id);
+          const removed = await stores.devices.remove(params.deviceId ?? '', user.id, record(clientParty(user), { device: params.deviceId ?? '', name: params.name ?? '' }));
+          if (!removed) throw new OpsError('That phone is no longer registered for this person.', 409, 'not_found');
+          await notices.send({ id: user.id, email: user.email, name: user.name }, 'client', 'device_removed', { about: removed.name });
+          return { target: clientParty(user), detail: { device: removed.id, name: removed.name }, redirect: `/ops/users/${user.id}?done=saved` };
         },
       });
       const linkable = async (id: string | undefined): Promise<UserRecord> => {
@@ -2067,12 +2106,12 @@ ${locked && h`<div class="card"><h2>Unlock</h2><p class="muted">Clears the faile
           },
         });
       simple('unlock', 'client.unlock', 'unlocked', { verb: 'Unlock', consequence: () => 'Clears the count of failed sign-in attempts, so the person can try again now. Their password and authenticator are not changed.' }, async (user) => auth.unlock(user));
-      simple('revoke-sessions', 'client.revoke_sessions', 'revoked', { verb: 'Revoke all sessions of', consequence: (sessions) => `Ends their ${sessions}. They are signed out everywhere and can sign in again.` }, async (user, { requester, source }) => ({ sessions: String(await revokeClientSessions(requester, user, source, 'revoked by ops')) }));
+      simple('revoke-sessions', 'client.revoke_sessions', 'revoked', { verb: 'Revoke all sessions of', consequence: (sessions) => `Ends their ${sessions}. They are signed out everywhere and can sign in again.` }, async (user, { requester, source }) => ({ sessions: String(await revokeClientSessions(requester, user, source, 'revoked by ops', true)) }));
       simple('disable', 'client.disable', 'disabled', { verb: 'Disable', danger: true, consequence: (sessions) => `They cannot sign in until re-enabled${TWO}. Ends their ${sessions} and cancels any unused activation link.` }, async (user, { requester, source, record }) => {
         // On record in the transaction that disables the person; what follows only clears up after it.
         await stores.directory.updateUser(user.id, (current) => ({ ...current, disabledAt: current.disabledAt ?? now() }), record(clientParty(user)));
         await stores.auth.activations.deleteWhere({ userId: user.id });
-        await revokeClientSessions(requester, user, source, 'user disabled');
+        await revokeClientSessions(requester, user, source, 'user disabled', true);
         // A reset that was waiting has nobody left to reset.
         await auth.cancelAuthenticatorResets(user, 'account disabled', source);
         await notices.send({ id: user.id, email: user.email, name: user.name }, 'client', 'account_disabled');

@@ -36,10 +36,12 @@ export type UserRole = 'creator' | 'approver' | 'admin';
 export interface Capabilities {
   forwardContracts: boolean;
   paymentApprovals: boolean;
+  /** The backend accepts biometric sign-in with a key held in the phone. Absent or false: the app never offers it. */
+  deviceKeys?: boolean;
 }
 
 /** Actions that can need a fresh authenticator code. */
-export type StepUpAction = 'payment.create' | 'payment.approve' | 'payment.reject' | 'payment.cancel' | 'beneficiary.create' | 'conversion.book';
+export type StepUpAction = 'payment.create' | 'payment.approve' | 'payment.reject' | 'payment.cancel' | 'beneficiary.create' | 'conversion.book' | 'device.enrol' | 'device.remove';
 
 /** A signed-in person acting for one company. */
 export interface Session {

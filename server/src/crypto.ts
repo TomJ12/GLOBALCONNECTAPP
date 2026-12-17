@@ -1,5 +1,5 @@
 /** Hashing, random tokens, passwords and TOTP. node:crypto only: no native add-ons. */
-import { createHash, createHmac, randomBytes, scrypt, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, createPublicKey, ECDH, randomBytes, scrypt, timingSafeEqual, verify as verifySignature, type KeyObject } from 'node:crypto';
 
 import { ApiError } from './errors';
 
@@ -304,4 +304,37 @@ export function checkTotp(secretBase32: string, code: string, nowMs: number, las
 export function otpauthUri(issuer: string, account: string, secretBase32: string): string {
   const label = `${encodeURIComponent(issuer)}:${encodeURIComponent(account)}`;
   return `otpauth://totp/${label}?secret=${secretBase32}&issuer=${encodeURIComponent(issuer)}&algorithm=SHA1&digits=6&period=30`;
+}
+
+// --- Signatures from a registered phone (auth/devices.ts) -----------------------------------------------------
+//
+// The phone holds a P-256 private key in its secure hardware; the server holds the public half, compressed (33
+// bytes), base64url. A signature is ECDSA with SHA-256 over the UTF-8 bytes of the message, as the raw r and s
+// (64 bytes), base64url.
+
+const fromBase64Url = (text: string): Buffer | null => (/^[A-Za-z0-9_-]+$/.test(text) ? Buffer.from(text, 'base64url') : null);
+
+/** The key as Node understands it, or null if it is not a point on the curve in compressed form. */
+function p256PublicKey(publicKey: string): KeyObject | null {
+  const compressed = fromBase64Url(publicKey);
+  if (!compressed || compressed.length !== 33 || (compressed[0] !== 2 && compressed[0] !== 3)) return null;
+  try {
+    const point = Buffer.from(ECDH.convertKey(compressed, 'prime256v1', undefined, undefined, 'uncompressed') as Buffer);
+    return createPublicKey({ key: { kty: 'EC', crv: 'P-256', x: point.subarray(1, 33).toString('base64url'), y: point.subarray(33, 65).toString('base64url') }, format: 'jwk' });
+  } catch {
+    return null;
+  }
+}
+export const isP256PublicKey = (publicKey: string): boolean => p256PublicKey(publicKey) !== null;
+
+/** Whether `signature` is this key's signature over exactly this message. Anything malformed is simply not one: it never throws. */
+export function verifyP256(publicKey: string, message: string, signature: string): boolean {
+  const key = p256PublicKey(publicKey);
+  const raw = typeof signature === 'string' ? fromBase64Url(signature) : null;
+  if (!key || !raw || raw.length !== 64) return false;
+  try {
+    return verifySignature('sha256', Buffer.from(message, 'utf8'), { key, dsaEncoding: 'ieee-p1363' }, raw);
+  } catch {
+    return false;
+  }
 }

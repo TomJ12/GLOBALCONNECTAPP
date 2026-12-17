@@ -43,8 +43,8 @@ const fixedSide = z.enum(['sell', 'buy']);
 
 const user = z.object({ id: text, email: text, displayName: text });
 const company = z.object({ id: text, name: text });
-export const stepUpAction = z.enum(['payment.create', 'payment.approve', 'payment.reject', 'payment.cancel', 'beneficiary.create', 'conversion.book']);
-export const capabilities = z.object({ forwardContracts: z.boolean(), paymentApprovals: z.boolean() });
+export const stepUpAction = z.enum(['payment.create', 'payment.approve', 'payment.reject', 'payment.cancel', 'beneficiary.create', 'conversion.book', 'device.enrol', 'device.remove']);
+export const capabilities = z.object({ forwardContracts: z.boolean(), paymentApprovals: z.boolean(), deviceKeys: z.boolean().optional() });
 export const session: z.ZodType<Session> = z.object({
   user,
   company,
