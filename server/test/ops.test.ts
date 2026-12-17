@@ -3352,6 +3352,8 @@ test('phones registered for biometric sign-in: staff see their names (never a ke
   const sent = h.outbox.sent.slice(mails);
   assert.match(sent.find((message) => message.to === AMIRA)?.text ?? '', /Biometric sign-in was turned off for a phone: Lost phone\./);
   assert.match(sent.find((message) => message.to === 'director@oversight.example')?.text ?? '', /What: Turn off biometric sign-in on the phone “Lost phone” of client Amira Shah/);
+  assert.ok(!h.outbox.sent.some((message) => `${message.text}${message.html ?? ''}`.includes(lostId)), 'no email names the phone by its id');
+  assert.ok(!(await h.stores.audit.query({ limit: 100_000 })).some((entry) => JSON.stringify(entry).includes(lostId)));
   assert.equal((await olu.act('/ops/users/usr_amira/devices/remove', { phone: deviceRef(lostId) })).status, 409, 'already gone');
 
   // "REVOKE ALL SESSIONS" signs the person out everywhere AND turns biometric sign-in off on every phone.

@@ -58,26 +58,9 @@ export function DeviceSignInCard() {
     setStatus(await deviceSignInStatus(accepts));
   }, [accepts, signOut]);
   useEffect(() => {
-    let live = true;
-    void deviceSignInStatus(accepts).then(async (next) => {
-      if (!live) return;
-      setStatus(next);
-      if (!next.offered) return;
-      try {
-        const list = (await getAuthClient().deviceKeys?.list()) ?? null;
-        if (list) await reconcileEnrolment(list.items);
-        const after = await deviceSignInStatus(accepts);
-        if (!live) return;
-        setDevices(list);
-        setStatus(after);
-      } catch (caught) {
-        if (live) setError(toProviderError(caught).userMessage);
-      }
-    });
-    return () => {
-      live = false;
-    };
-  }, [accepts]);
+    // The phone and the backend are asked; what they say is set when it arrives (nothing is set during the effect itself).
+    void Promise.resolve().then(load);
+  }, [load]);
 
   const turnOn = useSingleFlight(async () => {
     if (!status) return;
