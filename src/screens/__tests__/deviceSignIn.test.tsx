@@ -14,7 +14,7 @@ import { SettingsScreen } from '@/screens/SettingsScreen';
 import { SignInScreen } from '@/screens/SignInScreen';
 import { useConfirmStore } from '@/state/confirm';
 import { useSession } from '@/state/session';
-import { useStepUpStore } from '@/state/stepUp';
+import { requestStepUpCode, useStepUpStore } from '@/state/stepUp';
 import { enrolTestPhone, installMockBackend, renderScreen, sleep, startTestSession } from '@/test/utils';
 
 let phone: FakeDeviceKeyStore;
@@ -231,6 +231,22 @@ describe('the step-up sheet on a registered phone', () => {
     });
     expect(screen.getByText('Enter your authenticator code')).toBeOnTheScreen();
     expect(screen.queryByTestId('step-up-note')).toBeNull();
+    expect(settled).toBeNull();
+    await fireEvent.press(screen.getByTestId('step-up-cancel'));
+    await waitFor(() => expect(settled).toBe(false));
+  });
+
+  it('a check that breaks outright (throws) is not a yes either: the code is asked for', async () => {
+    await renderScreen(<SignInScreen />);
+    let settled: boolean | null = null;
+    await act(async () => {
+      void requestStepUpCode({ summary: 'Pay', authorize: async () => undefined, device: { name: 'Face ID', run: () => Promise.reject(new Error('broken')) } }).then((value) => {
+        settled = value;
+      });
+    });
+    expect(await screen.findByText('Enter your authenticator code')).toBeOnTheScreen();
+    expect(screen.getByTestId('step-up-note')).toHaveTextContent(/Face ID did not confirm it was you\./);
+    await sleep(20);
     expect(settled).toBeNull();
     await fireEvent.press(screen.getByTestId('step-up-cancel'));
     await waitFor(() => expect(settled).toBe(false));

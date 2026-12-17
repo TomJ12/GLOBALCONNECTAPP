@@ -127,6 +127,15 @@ describe('turning it on', () => {
     expect(phone.keys.size).toBe(3);
   });
 
+  it('removing a phone is refused without a fresh check for exactly that phone', async () => {
+    await startTestSession('finance@example.com', { stepUp: true });
+    const device = await enrolTestPhone();
+    await expect(keys().remove(device.id)).rejects.toMatchObject({ reason: 'step_up_required' });
+    await getAuthClient().authorizeAction('device.remove', { deviceId: 'dev_another' }, DEMO_CODE);
+    await expect(keys().remove(device.id)).rejects.toMatchObject({ reason: 'step_up_required' });
+    expect((await keys().list()).items).toHaveLength(1);
+  });
+
   it('a phone cannot vouch for a new phone: the step-up for registering is never offered to, or answered for, a phone', async () => {
     await startTestSession('finance@example.com', { stepUp: true });
     const device = await enrolTestPhone();
