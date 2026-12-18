@@ -3,6 +3,7 @@
  * requests. The same class serves the mock (in-memory transport) and, later, a
  * real HTTP transport. Every response is validated with zod before mapping.
  */
+import { Big } from 'big.js';
 import { z } from 'zod';
 
 import { payeeDigestSource } from '../../payeeDigest';
@@ -19,6 +20,8 @@ import type {
   Beneficiary as BeneficiaryType,
   Conversion,
   ForwardContract,
+  Ledger,
+  LedgerRequest,
   ListResult,
   NewBeneficiary,
   NewPayment,
@@ -50,6 +53,7 @@ import {
   mapRateHistory,
   mapTransaction,
   parseBody,
+  transactionKindOf,
   toCreateBeneficiaryParams,
 } from './mapping';
 import {
@@ -69,6 +73,9 @@ import {
   rawPayment,
   rawPaymentAuthorisations,
   rawRateHistory,
+  rawSenderDetails,
+  type RawPayment,
+  type RawTransaction,
   type RawContact,
 } from './raw';
 import type { Transport, TransportParams } from './transport';
@@ -99,6 +106,8 @@ const MAX_PAGE_SIZE = 100;
 const DEFAULT_MAX_PAGES = 50;
 /** How long a payee looked up for a list row is reused. Approvals always look payees up fresh. */
 const PAYEE_CACHE_MS = 5 * 60 * 1000;
+/** How many "who sent this?" questions are put to the provider at once while a ledger is read. */
+const LEDGER_LOOKUPS_AT_ONCE = 6;
 export const DEFAULT_REQUEST_TIMEOUT_MS = 20_000;
 
 /**
@@ -252,6 +261,85 @@ export class CurrencycloudClient implements ProviderClient {
       order_asc_desc: 'desc',
     });
     return mapPage(raw.pagination, raw.transactions.map(mapTransaction));
+  }
+
+  /**
+   * THE LEDGER of one currency account for a period (for statements). Every page is read, oldest first; a period
+   * with more entries than `maxEntries` is refused, never cut short. Each entry carries the balance after it,
+   * as the provider recorded it; the balance at the start is the balance before the first entry (or, in a period
+   * with none, the balance after the last entry before it).
+   */
+  async getLedger(request: LedgerRequest): Promise<Ledger> {
+    const currency = request.currency.toUpperCase();
+    const [fromMs, toMs] = [Date.parse(request.from), Date.parse(request.to)];
+    if (!Number.isFinite(fromMs) || !Number.isFinite(toMs) || fromMs >= toMs) throw new ProviderError('validation', { reason: 'statement_period', fields: ['from', 'to'] });
+    const find = (params: TransportParams) => this.call(rawFindTransactions, 'GET', '/v2/transactions/find', { currency, order: 'created_at', ...params });
+    // (The provider's "to" includes the instant it names; the period does not include its end.)
+    const within = { created_at_from: new Date(fromMs).toISOString(), created_at_to: new Date(toMs - 1).toISOString(), order_asc_desc: 'asc', per_page: String(MAX_PAGE_SIZE) };
+    const rows: RawTransaction[] = [];
+    for (let page = 1; ; ) {
+      const raw = await find({ ...within, page: String(page) });
+      // COMPLETE OR REFUSED: too many is said before any more are read, and a list that stops early is never returned.
+      if (raw.pagination.total_entries > request.maxEntries || rows.length + raw.transactions.length > request.maxEntries) throw new ProviderError('validation', { reason: 'statement_too_long', detail: `${raw.pagination.total_entries} entries in the period` });
+      rows.push(...raw.transactions);
+      if (raw.pagination.next_page <= page) break;
+      page = raw.pagination.next_page;
+    }
+    const inPeriod = rows.filter((row) => row.currency.toUpperCase() === currency && Date.parse(row.created_at) >= fromMs && Date.parse(row.created_at) < toMs);
+    const balanceAfter = (row: RawTransaction): Big => {
+      if (row.balance_amount === null || row.balance_amount === undefined) throw new ProviderError('malformed_response', { detail: `Ledger entry ${row.id} has no balance` });
+      return new Big(row.balance_amount);
+    };
+    const balanceBefore = (row: RawTransaction): Big => (row.type === 'credit' ? balanceAfter(row).minus(new Big(row.amount).abs()) : balanceAfter(row).plus(new Big(row.amount).abs()));
+    let opening: Big;
+    const first = inPeriod[0];
+    if (first) opening = balanceBefore(first);
+    else {
+      // Nothing in the period: the balance stood where the last entry before it left it; failing that, where the
+      // first entry after it found it; failing that (an account with no entries at all), where it stands now.
+      const before = (await find({ created_at_to: new Date(fromMs - 1).toISOString(), order_asc_desc: 'desc', per_page: '1', page: '1' })).transactions[0];
+      const after = before ? undefined : (await find({ created_at_from: new Date(toMs).toISOString(), order_asc_desc: 'asc', per_page: '1', page: '1' })).transactions[0];
+      opening = before ? balanceAfter(before) : after ? balanceBefore(after) : new Big((await this.listBalances()).find((balance) => balance.currency === currency)?.amount ?? '0');
+    }
+
+    // Who was paid, and who paid: the payee of each payment, the sender of each inbound payment.
+    const payments = new Map<string, RawPayment>();
+    if (inPeriod.some((row) => row.related_entity_type === 'payment')) {
+      const found = await this.allPages(rawFindPayments, 'GET', '/v2/payments/find', { currency, order: 'created_at', order_asc_desc: 'desc' }, (page) => ({ items: page.payments, nextPage: page.pagination.next_page }));
+      for (const payment of found.items) payments.set(payment.id, payment);
+    }
+    const payees = payments.size > 0 ? new Map((await this.listBeneficiaries()).items.map((payee) => [payee.id, payee.name])) : new Map<string, string>();
+    const senders = new Map<string, { name: string | null; reference: string | null }>();
+    const inbound = inPeriod.filter((row) => row.type === 'credit' && row.related_entity_type === 'inbound_funds');
+    for (let at = 0; at < inbound.length; at += LEDGER_LOOKUPS_AT_ONCE) {
+      await Promise.all(
+        inbound.slice(at, at + LEDGER_LOOKUPS_AT_ONCE).map(async (row) => {
+          // A sender the provider cannot name is left unnamed; the entry itself is still on the statement.
+          const details = await this.call(rawSenderDetails, 'GET', `/v2/transactions/sender/${encodeURIComponent(row.related_entity_id)}`).catch(() => null);
+          senders.set(row.id, { name: details?.sender?.split(';')[0]?.trim() || null, reference: details?.additional_information?.trim() || null });
+        }),
+      );
+    }
+    return {
+      currency,
+      openingBalance: opening.toFixed(),
+      entries: inPeriod.map((row) => {
+        const payment = row.related_entity_type === 'payment' ? payments.get(row.related_entity_id) : undefined;
+        const sender = senders.get(row.id);
+        return {
+          id: row.id,
+          postedAt: row.created_at,
+          direction: row.type,
+          amount: new Big(row.amount).abs().toFixed(),
+          balanceAfter: balanceAfter(row).toFixed(),
+          kind: transactionKindOf(row.action),
+          counterparty: payment ? (payees.get(payment.beneficiary_id) ?? null) : (sender?.name ?? null),
+          reference: payment ? payment.reference || null : (sender?.reference ?? null),
+          relatedId: row.related_entity_id || null,
+          shortReference: row.related_entity_short_reference || payment?.short_reference || null,
+        };
+      }),
+    };
   }
 
   // --- Rates and conversions --------------------------------------------------

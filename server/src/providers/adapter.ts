@@ -8,7 +8,7 @@
  * adapter at all.
  */
 import type { ProviderClient } from '@/api/provider';
-import type { Capabilities } from '@/api/types';
+import type { Capabilities, Ledger, LedgerRequest } from '@/api/types';
 
 import type { CompanyRecord, ProviderKey } from '../store/types';
 
@@ -16,6 +16,8 @@ export interface ProviderAdapter extends ProviderClient {
   readonly capabilities: Capabilities;
   /** Every server-side adapter must be able to say whether a payee's destination has changed (see @/api/digest). */
   beneficiaryDigestSource(beneficiaryId: string): Promise<string | null>;
+  /** Every server-side adapter can give the ledger of a currency account for a period, complete or refused (statements are made from it). */
+  getLedger(request: LedgerRequest): Promise<Ledger>;
 }
 
 export type ProviderMapping = Pick<CompanyRecord, 'providerAccountId' | 'providerContactId'>;

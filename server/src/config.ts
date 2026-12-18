@@ -137,6 +137,12 @@ export interface Config {
   writeRequestsPerMinute: number;
   /** Reads (GET) a signed-in session may make per minute. Generous: it is a ceiling on scraping and on load, not a throttle on use. */
   readRequestsPerMinute: number;
+  /** STATEMENT_MAX_MONTHS: the longest period one statement covers. */
+  statementMaxMonths: number;
+  /** STATEMENT_MAX_ENTRIES: the most transactions in one statement request. More is refused, never cut short. */
+  statementMaxEntries: number;
+  /** STATEMENTS_PER_MINUTE: statements one signed-in person may ask for in a minute (each reads a whole period from the provider). */
+  statementsPerMinute: number;
 
   providers: ProviderCredentials;
 }
@@ -455,6 +461,9 @@ export function loadConfig(env: Env = process.env): Config {
     authRequestsPerNetworkPerMinute: 90,
     writeRequestsPerMinute: 60,
     readRequestsPerMinute: 600,
+    statementMaxMonths: numberOf('STATEMENT_MAX_MONTHS', 12, 1, 36),
+    statementMaxEntries: numberOf('STATEMENT_MAX_ENTRIES', 5000, 100, 50_000),
+    statementsPerMinute: numberOf('STATEMENTS_PER_MINUTE', 10, 1, 600),
     providers,
   };
 }

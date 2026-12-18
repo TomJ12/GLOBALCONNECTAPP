@@ -116,6 +116,7 @@ export class MockEqualsServer implements EqualsTransport {
 
     if (key === 'GET /v2/budgets') return this.ok(this.page([this.budget()], query));
     if (key === 'GET /v2/activity') return this.ok(this.page(this.state.activity, query));
+    if (key === 'GET /v2/activity/ledger') return this.ledger(query);
     if (key === 'GET /v2/rates') return this.rate(query);
     if (key === 'POST /v2/orders/quote') return this.quote(body);
     if (key === 'POST /v2/orders/trade') return this.trade(body);
@@ -208,9 +209,32 @@ export class MockEqualsServer implements EqualsTransport {
     return this.ok({ from: query.from, to: query.to, rate: Number(rate.toString()), timestamp: this.iso() });
   }
 
-  private move(currency: string, delta: Big, row: { type: string; description: string; reference?: string }): void {
+  /**
+   * INVENTED: the ledger of one currency for a period (`from` included, `to` excluded), OLDEST FIRST, each row
+   * with the balance after it, and the balance at the start of the period.
+   */
+  private ledger(query: Record<string, string>) {
+    const currency = (query.currencyCode ?? '').toUpperCase();
+    const [fromMs, toMs] = [Date.parse(query.from ?? ''), Date.parse(query.to ?? '')];
+    if (!currency) return this.fail(400, 'invalid_request', 'currencyCode');
+    if (Number.isNaN(fromMs) || Number.isNaN(toMs) || fromMs >= toMs) return this.fail(400, 'invalid_request', 'from');
+    // (Stored newest first.)
+    const all = this.state.activity.filter((row) => row.currencyCode === currency).reverse();
+    const at = (row: Json) => Date.parse(row.createdAt as string);
+    const before = (row: Json) => new Big(row.balanceAfter as number).minus(new Big(row.amount as number).times(row.direction === 'in' ? 1 : -1));
+    const rows = all.filter((row) => at(row) >= fromMs && at(row) < toMs);
+    const last = [...all].reverse().find((row) => at(row) < fromMs);
+    const next = all.find((row) => at(row) >= fromMs);
+    const opening = last ? new Big(last.balanceAfter as number) : next ? before(next) : (this.state.balances.get(currency) ?? new Big(0));
+    return this.ok({ ...this.page(rows, query), openingBalance: round(opening, currency) });
+  }
+
+  private move(currency: string, delta: Big, row: { type: string; description: string; reference?: string; counterpartyName?: string; orderId?: string }): void {
     this.state.balances.set(currency, (this.state.balances.get(currency) ?? new Big(0)).plus(delta));
     this.state.activity.unshift({
+      balanceAfter: round(this.state.balances.get(currency) as Big, currency),
+      ...(row.counterpartyName ? { counterpartyName: row.counterpartyName } : {}),
+      ...(row.orderId ? { orderId: row.orderId } : {}),
       id: this.id('ACT'),
       type: row.type,
       direction: delta.gte(0) ? 'in' : 'out',
@@ -270,8 +294,8 @@ export class MockEqualsServer implements EqualsTransport {
     const from = { amount: client?.from ?? quoted.from.amount, currency: quoted.from.currency };
     const to = { amount: client?.to ?? quoted.to.amount, currency: quoted.to.currency };
     if ((this.state.balances.get(from.currency) ?? new Big(0)).lt(from.amount)) return this.fail(422, 'insufficient_funds');
-    this.move(from.currency, new Big(from.amount).neg(), { type: 'exchange', description: `Exchange to ${to.currency}`, reference: orderId });
-    this.move(to.currency, new Big(to.amount), { type: 'exchange', description: `Exchange from ${from.currency}`, reference: orderId });
+    this.move(from.currency, new Big(from.amount).neg(), { type: 'exchange', description: `Exchange to ${to.currency}`, reference: orderId, orderId });
+    this.move(to.currency, new Big(to.amount), { type: 'exchange', description: `Exchange from ${from.currency}`, reference: orderId, orderId });
     const trade = { ...held.body, ...(client ? { clientAmounts: { from: from.amount, to: to.amount } } : {}), status: 'complete', createdAt: this.iso() };
     this.state.trades.set(orderId, trade);
     return this.ok(trade);
@@ -316,7 +340,7 @@ export class MockEqualsServer implements EqualsTransport {
       createdAt: this.iso(),
     };
     this.state.paymentOrders.unshift(order);
-    this.move(currency, new Big(payments.amount).neg(), { type: 'payment', description: `Payment to ${String(recipient.name)}`, reference: payments.externalReference });
+    this.move(currency, new Big(payments.amount).neg(), { type: 'payment', description: `Payment to ${String(recipient.name)}`, reference: payments.externalReference, counterpartyName: String(recipient.name) });
     return this.ok(order);
   }
 
@@ -363,9 +387,15 @@ export class MockEqualsServer implements EqualsTransport {
       [12, 'payment', 'out', 'EUR', 18975.5, 'Payment to Vignoble Saint-Clair SARL', 'VSC-0917', 'sample-recipient-vignoble'],
       [15, 'deposit', 'in', 'USD', 9410.2, 'Customer payment', 'CB-5440'],
     ];
+    // Each row carries the balance after it: worked back from today's balances, newest first.
+    const running = new Map<string, Big>(state.balances);
     for (const [daysAgo, type, direction, currencyCode, amount, description, reference, recipientId] of history) {
       const createdAt = this.iso(-daysAgo * DAY_MS);
-      state.activity.push({ id: this.id('ACT'), type, direction, amount, currencyCode, description, reference, status: 'complete', createdAt });
+      const balanceAfter = running.get(currencyCode) ?? new Big(0);
+      running.set(currencyCode, direction === 'in' ? balanceAfter.minus(amount) : balanceAfter.plus(amount));
+      // SAMPLE: who paid in (a made-up customer), or the payee's name.
+      const counterpartyName = recipientId ? String(state.recipients.find((row) => row.id === recipientId)?.name ?? '') : type === 'deposit' ? 'Hallam & Reeve Wine Merchants Ltd' : '';
+      state.activity.push({ id: this.id('ACT'), type, direction, amount, currencyCode, description, reference, status: 'complete', createdAt, balanceAfter: round(balanceAfter, currencyCode), ...(counterpartyName ? { counterpartyName } : {}) });
       if (recipientId) {
         state.paymentOrders.push({
           orderId: this.id('ORD'),

@@ -120,6 +120,30 @@ export const rawActivity = list(
   }),
 );
 
+/** INVENTED: GET /v2/activity/ledger: one currency, a period, oldest first, with the balance after each row and at the start. */
+export const rawLedger = z.object({
+  limit: z.number(),
+  offset: z.number(),
+  count: z.number(),
+  openingBalance: z.number(),
+  rows: z.array(
+    z.object({
+      id: z.string(),
+      type: z.string(),
+      direction: z.enum(['in', 'out']),
+      amount: z.number(),
+      currencyCode: z.string(),
+      description: z.string(),
+      reference: z.string().optional(),
+      counterpartyName: z.string().optional(),
+      orderId: z.string().optional(),
+      balanceAfter: z.number(),
+      status: z.string(),
+      createdAt: z.string(),
+    }),
+  ),
+});
+
 /** INVENTED: GET /v2/rates */
 export const rawRate = z.object({ from: z.string(), to: z.string(), rate: z.number(), timestamp: z.string() });
 

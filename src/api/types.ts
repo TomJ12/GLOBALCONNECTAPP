@@ -121,6 +121,8 @@ export interface ActivationResult {
 export interface CompanyProfile {
   id: string;
   companyName: string;
+  /** The company's postal address, a line at a time, when the provider holds one. Absent or empty when it does not. */
+  address?: string[];
   /** Commercial plan label. Null when the backend does not supply one. */
   planName: string | null;
 }
@@ -164,6 +166,117 @@ export interface Transaction {
   reference: string | null;
   status: TransactionStatus;
   createdAt: IsoDateTime;
+}
+
+// --- The ledger of one currency account, and statements made from it ------------------------------
+
+/** One movement on a currency account, as the provider posted it. */
+export interface LedgerEntry {
+  id: string;
+  /** When it was posted. */
+  postedAt: IsoDateTime;
+  direction: 'credit' | 'debit';
+  /** Always positive. */
+  amount: DecimalString;
+  /** The account's balance straight after this entry. */
+  balanceAfter: DecimalString;
+  kind: TransactionKind;
+  /** Who paid, or was paid, when the provider says. */
+  counterparty: string | null;
+  /** The payer's or the client's own reference. */
+  reference: string | null;
+  /** The provider's id of the payment or exchange this entry belongs to, when it belongs to one. */
+  relatedId: string | null;
+  /** The short reference of that payment or exchange. */
+  shortReference: string | null;
+}
+
+/** A period of one currency account: `from` included, `to` excluded (instants). */
+export interface LedgerRequest {
+  currency: CurrencyCode;
+  from: IsoDateTime;
+  to: IsoDateTime;
+  /** More entries than this in the period: refused (`statement_too_long`), never cut short. */
+  maxEntries: number;
+}
+
+export interface Ledger {
+  currency: CurrencyCode;
+  /** The balance at `from`, before the first entry. */
+  openingBalance: DecimalString;
+  /** Every entry of the period, OLDEST FIRST. Complete, or the request was refused. */
+  entries: LedgerEntry[];
+}
+
+export type StatementLineType = 'payment_received' | 'payment_sent' | 'exchange' | 'fee' | 'money_in' | 'money_out';
+
+/** What an exchange line says about the trade: what was sold and bought, and the CLIENT's rate. Never anything else about the rate. */
+export interface StatementExchange {
+  soldAmount: DecimalString;
+  soldCurrency: CurrencyCode;
+  boughtAmount: DecimalString;
+  boughtCurrency: CurrencyCode;
+  /** Units of `rateQuote` per one `rateBase`. */
+  rate: DecimalString;
+  rateBase: CurrencyCode;
+  rateQuote: CurrencyCode;
+}
+
+export interface StatementLine {
+  /** The London calendar day it was posted, YYYY-MM-DD. */
+  date: IsoDate;
+  postedAt: IsoDateTime;
+  type: StatementLineType;
+  /** "Payment received", "Payment sent", "Exchange", "Fee", "Money in", "Money out". */
+  heading: string;
+  counterparty: string | null;
+  reference: string | null;
+  /** Global Connect's reference for the payment or exchange. */
+  id: string | null;
+  exchange: StatementExchange | null;
+  /** Exactly one of the two is set. In the currency's own decimals. */
+  moneyIn: DecimalString | null;
+  moneyOut: DecimalString | null;
+  /** The balance after this line. */
+  balance: DecimalString;
+}
+
+/**
+ * A statement of one currency account for a period. THE ONE SOURCE OF TRUTH: the PDF, the spreadsheet and the
+ * page staff see are all printed from this, and it is only ever issued when its figures reconcile exactly
+ * (closing = opening + money in − money out = the balance after the last line).
+ */
+export interface Statement {
+  /** Statement reference, for example GC-ST-20261218-7K2M9QXA. */
+  reference: string;
+  generatedAt: IsoDateTime;
+  currency: CurrencyCode;
+  /** Both days included, London calendar. */
+  period: { from: IsoDate; to: IsoDate };
+  issuer: { name: string; addressLines: string[]; phone: string; email: string };
+  holder: {
+    name: string;
+    /** Empty when no address is held: the lines are then left out, not filled in. */
+    addressLines: string[];
+    accountNumber: string | null;
+    sortCode: string | null;
+    iban: string | null;
+    bic: string | null;
+  };
+  openingBalance: DecimalString;
+  moneyIn: DecimalString;
+  moneyOut: DecimalString;
+  closingBalance: DecimalString;
+  lines: StatementLine[];
+  /** A bracketed placeholder until Global Connect compliance supplies the wording. */
+  disclosure: string;
+}
+
+export interface StatementRequest {
+  /** A currency code, or `all` for one statement per currency account. */
+  currency: CurrencyCode | 'all';
+  from: IsoDate;
+  to: IsoDate;
 }
 
 export interface Page<T> {

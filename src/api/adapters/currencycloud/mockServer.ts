@@ -16,6 +16,13 @@ import type { MockControls } from '../../mockControls';
 import type { Transport, TransportParams, TransportRequest, TransportResponse } from './transport';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
+/** SAMPLE customers who pay the sample company: [name, country, the start of their references]. */
+const SAMPLE_SENDERS = [
+  ['Alder & Finch Retail Ltd', 'GB', 'INV'],
+  ['Coastline Outfitters Inc', 'US', 'PO'],
+  ['Brennholt Handels GmbH', 'DE', 'RE'],
+  ['Marlow Garden Centres Ltd', 'GB', 'INV'],
+] as const;
 /** Requests that change something. Used by "writes only" failure injection and "applied late". */
 const WRITE_PATHS = [/\/conversions\/create$/, /\/payments\/create$/, /\/payments\/authorise$/, /\/payments\/[^/]+\/delete$/, /\/beneficiaries\/create$/];
 
@@ -58,7 +65,9 @@ interface StoredQuote {
 }
 
 interface State {
-  account: { id: string; account_name: string };
+  account: { id: string; account_name: string; street?: string; city?: string; postal_code?: string; country?: string };
+  /** Who sent each inbound payment, by the id of the inbound funds. */
+  senders: Map<string, { name: string; country: string; reference: string }>;
   me: Contact;
   contacts: Map<string, Contact>;
   balances: Map<string, BalanceRow>;
@@ -233,7 +242,7 @@ export class MockCurrencycloudServer implements Transport {
     if (key === 'GET /v2/accounts/current') return ok(this.accountBody());
     if (key === 'GET /v2/balances/find') return this.findBalances();
     if (key === 'GET /v2/funding_accounts/find') return this.findFundingAccounts(params);
-    if (key === 'GET /v2/transactions/find') return this.paginate('transactions', this.state.transactions, params);
+    if (key === 'GET /v2/transactions/find') return this.findTransactions(params);
     if (key === 'GET /v2/rates/find') return this.findRates(params);
     if (key === 'GET /v2/rates/history') return this.rateHistory(params);
     if (key === 'POST /v2/quotes/create') return this.createQuote(params);
@@ -258,6 +267,12 @@ export class MockCurrencycloudServer implements Transport {
     if (method === 'GET' && contactMatch) {
       const contact = this.state.contacts.get(contactMatch[1] ?? '');
       return contact ? ok(this.contactBody(contact)) : this.notFound();
+    }
+    const senderMatch = /^\/v2\/transactions\/sender\/([^/]+)$/.exec(path);
+    if (method === 'GET' && senderMatch) {
+      const sender = this.state.senders.get(decodeURIComponent(senderMatch[1] ?? ''));
+      // As the provider gives it: one string, its parts separated by semicolons, the name first.
+      return sender ? ok({ id: senderMatch[1], sender: `${sender.name};;${sender.country};;;`, additional_information: sender.reference }) : this.notFound();
     }
     const deleteMatch = /^\/v2\/payments\/([^/]+)\/delete$/.exec(path);
     if (method === 'POST' && deleteMatch) return this.deletePayment(deleteMatch[1] ?? '');
@@ -661,11 +676,27 @@ export class MockCurrencycloudServer implements Transport {
 
   // --- Payments ---------------------------------------------------------------
 
+  /**
+   * Find Transactions: by currency and by when they were created (both ends included), in the order asked for.
+   * Each row carries `balance_amount`, the balance after it.
+   */
+  private findTransactions(params: TransportParams | undefined): TransportResponse {
+    const currency = one(params, 'currency')?.toUpperCase();
+    const [from, to] = [one(params, 'created_at_from'), one(params, 'created_at_to')];
+    const [fromMs, toMs] = [from ? Date.parse(from) : -Infinity, to ? Date.parse(to) : Infinity];
+    if (Number.isNaN(fromMs) || Number.isNaN(toMs)) return fail(400, 'transaction_find_failed', 'created_at_from', 'created_at_from_is_in_invalid_format', 'created_at is invalid');
+    // (Stored newest first. Oldest first is that list turned round: entries made in the same instant keep their order.)
+    const stored = this.state.transactions.filter((row) => (!currency || row.currency === currency) && Date.parse(row.created_at as string) >= fromMs && Date.parse(row.created_at as string) <= toMs);
+    return this.paginate('transactions', one(params, 'order_asc_desc') === 'asc' ? [...stored].reverse() : stored, params);
+  }
+
   private findPayments(params: TransportParams | undefined): TransportResponse {
     const status = one(params, 'status');
     const wanted = one(params, 'unique_request_id');
+    const currency = one(params, 'currency')?.toUpperCase();
     const rows = this.state.payments.filter(
       (payment) =>
+        (currency ? payment.currency === currency : true) &&
         (status ? payment.status === status : payment.status !== 'deleted') &&
         (wanted ? payment.unique_request_id === wanted : true),
     );
@@ -828,7 +859,9 @@ export class MockCurrencycloudServer implements Transport {
     const accountsTeam: Contact = { id: 'sample-contact-accounts', first_name: 'Accounts', last_name: 'team', email_address: 'accounts@example.com' };
 
     this.state = {
-      account: { id: 'sample-account-0001', account_name: 'Northfield Trading Ltd' },
+      // SAMPLE address (made up, like the rest of the sample company).
+      account: { id: 'sample-account-0001', account_name: 'Northfield Trading Ltd', street: '14 Sample Wharf', city: 'Sampleton', postal_code: 'SA1 2PL', country: 'GB' },
+      senders: new Map(),
       me,
       contacts: new Map([
         [me.id, me],
@@ -969,6 +1002,11 @@ export class MockCurrencycloudServer implements Transport {
       const value = new Big(amount);
       let relatedId = this.nextId('inbound');
       let relatedReference = '';
+      if (action === 'funding') {
+        // SAMPLE senders: each inbound payment names who sent it and their reference.
+        const sender = SAMPLE_SENDERS[state.senders.size % SAMPLE_SENDERS.length] as (typeof SAMPLE_SENDERS)[number];
+        state.senders.set(relatedId, { name: sender[0], country: sender[1], reference: `${sender[2]}-${3300 + state.senders.size}` });
+      }
       if (action === 'payment' && beneficiaryId) {
         const payment = this.paymentBody({
           beneficiaryId,

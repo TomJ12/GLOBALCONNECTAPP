@@ -17,6 +17,8 @@ import type {
   CurrencyCode,
   ListResult,
   ForwardContract,
+  Ledger,
+  LedgerRequest,
   NewBeneficiary,
   NewPayment,
   Page,
@@ -74,6 +76,13 @@ export interface ProviderClient {
    * provider directly have this.
    */
   beneficiaryDigestSource?(beneficiaryId: string): Promise<string | null>;
+  /**
+   * The ledger of one currency account for a period: the balance at its start and every entry in it, oldest
+   * first, each with the balance after it. COMPLETE OR REFUSED: every page is read; a period with more entries
+   * than `maxEntries` is rejected with `statement_too_long`, never cut short. Only backends that talk to a
+   * provider directly have this (statements are made from it: src/statements/build.ts).
+   */
+  getLedger?(request: LedgerRequest): Promise<Ledger>;
   /** Withdraw a payment that is still waiting for approval. Only a backend that holds payments itself has this. */
   cancelPayment?(paymentId: string): Promise<void>;
 }

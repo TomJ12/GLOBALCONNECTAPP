@@ -16,9 +16,12 @@ import { z } from 'zod';
 
 import { isProviderError, type ProviderError } from '@/api/errors';
 import * as schemas from '@/api/schemas';
-import type { Conversion, NewBeneficiary, Session, StepUpAction, UserRole } from '@/api/types';
+import type { Conversion, NewBeneficiary, Session, Statement, StepUpAction, UserRole } from '@/api/types';
+import { statementsCsv } from '@/statements/csv';
+import { statementFileName } from '@/statements/template';
 
 import { AuthService, partyOf, reasonOf, type SessionContext } from '../auth/service';
+import { Statements } from '../statements/service';
 import type { Config } from '../config';
 import { safeEqual, sha256 } from '../crypto';
 import { ApiError } from '../errors';
@@ -311,6 +314,7 @@ export async function buildApp(deps: AppDeps) {
   // (Registering or removing a phone always takes a fresh check, when the feature is on at all.)
   const stepUpActions: StepUpAction[] = [...BASE_STEP_UP, 'account.sign_out_everywhere', ...(config.stepUpConversions ? (['conversion.book'] as const) : []), ...(config.deviceKeys ? (['device.enrol', 'device.remove'] as const) : [])];
   const devices = new DeviceKeys(deps.stores, config, auth, now);
+  const statements = new Statements(deps.stores, config, now, (message, detail) => app.log.error(detail, message));
 
   const app = Fastify({
     // The proxies' own addresses (preferred), or a number of hops counted back from the connection: never "trust whatever
@@ -389,6 +393,7 @@ export async function buildApp(deps: AppDeps) {
   const bySource = limiter(deps.maxRateWindows ?? MAX_RATE_WINDOWS);
   const byNetwork = limiter(deps.maxRateWindows ?? MAX_RATE_WINDOWS);
   const byAccount = limiter(MAX_RATE_WINDOWS);
+  const byStatement = limiter(MAX_RATE_WINDOWS);
 
   /**
    * Unauthenticated and code-checking routes. Counted per source (an IPv4
@@ -728,6 +733,36 @@ export async function buildApp(deps: AppDeps) {
       api.get('/transactions', async (request) => {
         const context = await companyOf(request);
         return withProvider(context, (provider) => provider.listTransactions(pageOf(request)));
+      });
+
+      // --- Statements ---------------------------------------------------------
+      // A statement of one currency account (or of each: `currency=all`) for a period of whole London days. JSON
+      // is the statement itself; `format=csv` is the same statement as a spreadsheet. For any member of the company
+      // who can see its activity; no fresh code (nothing moves). Each one reads a whole period from the provider,
+      // so they are counted per person; and each is on record: who, which company, which account, which period.
+      api.get('/statements', async (request, reply) => {
+        const context = await companyOf(request);
+        byStatement(`user:${context.user.id}`, config.statementsPerMinute);
+        const raw = request.query as Record<string, unknown>;
+        const format = raw.format === undefined || raw.format === 'json' ? 'json' : raw.format === 'csv' ? 'csv' : null;
+        if (!format) throw new ApiError('validation', { fields: ['format'] });
+        const query = statements.parse(raw);
+        const who = partyOf(context.user);
+        const target = { type: 'company' as const, id: context.company.id, label: context.company.name };
+        const detail = { currency: query.currency, from: query.from, to: query.to, format };
+        let made: Statement[];
+        try {
+          made = await withProvider(context, (provider) => statements.make(context.company, provider, query));
+        } catch (error) {
+          await auth.record('client.statement.download', 'failure', who, request.ip, { ...detail, reason: error instanceof ApiError ? (error.options.reason ?? error.kind) : isProviderError(error) ? (error.reason ?? error.kind) : 'error' }, target);
+          throw error;
+        }
+        await auth.record('client.statement.download', 'success', who, request.ip, { ...detail, statements: String(made.length), transactions: String(made.reduce((sum, item) => sum + item.lines.length, 0)), references: made.map((item) => item.reference).join(' ') }, target);
+        if (format === 'json') return { statements: made };
+        return reply
+          .header('Content-Type', 'text/csv; charset=utf-8')
+          .header('Content-Disposition', `attachment; filename="${statementFileName(made, 'csv')}"`)
+          .send(statementsCsv(made));
       });
 
       const pairOf = (request: FastifyRequest) => {

@@ -33,6 +33,8 @@ import type {
   RateHistory,
   RatePair,
   Transaction,
+  Ledger,
+  LedgerRequest,
 } from '@/api/types';
 import { currencyDecimals } from '@/lib/money';
 
@@ -55,6 +57,7 @@ import {
   type RawOrderQuote,
   type RawPaymentOrder,
   type RawRecipient,
+  rawLedger,
 } from './raw';
 
 const REQUEST_TIMEOUT_MS = 20_000;
@@ -62,6 +65,8 @@ const PAGE_LIMIT = 100;
 const MAX_PAGES = 50;
 
 const money = (amount: number, currency: string): string => new Big(amount).toFixed(currencyDecimals(currency));
+/** Rows of a ledger asked for at a time. */
+const LEDGER_PAGE = 200;
 const compactDate = (iso: string): string => iso.replace(/-/g, '');
 const isoDate = (compact: string): string => `${compact.slice(0, 4)}-${compact.slice(4, 6)}-${compact.slice(6, 8)}`;
 
@@ -279,6 +284,40 @@ export class EqualsAdapter implements ProviderAdapter {
         createdAt: row.createdAt,
       })),
     );
+  }
+
+  /** The ledger of one currency for a period, every page of it, oldest first (see the contract: complete or refused). */
+  async getLedger(request: LedgerRequest): Promise<Ledger> {
+    const currency = request.currency.toUpperCase();
+    const kinds: Record<string, Transaction['kind']> = { payment: 'payment', exchange: 'conversion', deposit: 'funding', fee: 'fee' };
+    const entries: Ledger['entries'] = [];
+    let opening: string | null = null;
+    for (let offset = 0; ; offset += LEDGER_PAGE) {
+      const raw = await this.call(rawLedger, 'GET', '/v2/activity/ledger', { currencyCode: currency, from: request.from, to: request.to, limit: String(LEDGER_PAGE), offset: String(offset) });
+      if (raw.count > request.maxEntries) throw new ProviderError('validation', { reason: 'statement_too_long', detail: `${raw.count} entries in the period` });
+      opening ??= money(raw.openingBalance, currency);
+      for (const row of raw.rows) {
+        entries.push({
+          id: row.id,
+          postedAt: row.createdAt,
+          direction: row.direction === 'in' ? 'credit' : 'debit',
+          amount: money(row.amount, currency),
+          balanceAfter: money(row.balanceAfter, currency),
+          kind: kinds[row.type] ?? 'other',
+          counterparty: row.counterpartyName ? row.counterpartyName : null,
+          // (An exchange's "reference" here is its order id, which is given as the id below.)
+          reference: row.type !== 'exchange' && row.reference ? row.reference : null,
+          relatedId: row.orderId ?? null,
+          shortReference: row.orderId ?? null,
+        });
+      }
+      // A page that is short, or the last of them: done. A list that stopped early for any other reason is not returned.
+      if (raw.rows.length === 0 || offset + raw.rows.length >= raw.count) {
+        if (entries.length !== raw.count) throw new ProviderError('malformed_response', { detail: 'The ledger changed while it was being read' });
+        break;
+      }
+    }
+    return { currency, openingBalance: opening ?? '0', entries };
   }
 
   async getRate(base: string, quote: string): Promise<RatePair> {

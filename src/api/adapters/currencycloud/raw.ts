@@ -34,6 +34,12 @@ export const rawAuthToken = z.object({ auth_token: z.string().min(1) });
 export const rawAccount = z.object({
   id: z.string(),
   account_name: z.string(),
+  // The account's postal address, where the provider holds one.
+  street: optionalText,
+  city: optionalText,
+  state_or_province: optionalText,
+  postal_code: optionalText,
+  country: optionalText,
 });
 
 // GET /v2/contacts/{id}
@@ -99,6 +105,14 @@ export const rawTransaction = z.object({
 export const rawFindTransactions = z.object({
   transactions: z.array(rawTransaction),
   pagination: rawPagination,
+});
+
+// GET /v2/transactions/sender/{entity_id}: who sent an inbound payment. `sender` is one string, its parts
+// separated by semicolons, the name first.
+export const rawSenderDetails = z.object({
+  id: z.string(),
+  sender: optionalText,
+  additional_information: optionalText,
 });
 
 // GET /v2/rates/find -> { rates: { GBPUSD: [bid, offer] }, unavailable: [] }

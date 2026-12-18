@@ -56,7 +56,10 @@ export type ProviderErrorReason =
   | 'creator_unavailable'
   | 'too_many_alerts'
   | 'device_invalid'
-  | 'too_many_devices';
+  | 'too_many_devices'
+  | 'statement_period'
+  | 'statement_too_long'
+  | 'statement_unreconciled';
 
 const REASON_MESSAGES: Record<ProviderErrorReason, string> = {
   invalid_credentials: 'That email and password do not match an account. Check them and try again.',
@@ -69,6 +72,9 @@ const REASON_MESSAGES: Record<ProviderErrorReason, string> = {
   too_many_alerts: 'You have the most rate alerts you can have. Delete one to add another.',
   device_invalid: 'That did not work on this phone. Use your password and a code from your authenticator app instead.',
   too_many_devices: 'You have the most phones you can have set up for this. Remove one to add another.',
+  statement_period: 'That period cannot be used. Check that it starts on or before the day it ends, does not end in the future, and is not too long.',
+  statement_too_long: 'There are too many transactions in that period for one statement. Choose a shorter period.',
+  statement_unreconciled: 'We could not produce this statement because its figures did not add up. Nothing was issued. Try again later or contact Global Connect.',
   weak_password: 'That password is not allowed. Use at least 12 characters and avoid common passwords.',
   step_up_required: 'This needs a code from your authenticator app. Try again.',
   step_up_invalid: 'The code check for this action has expired or does not match. Try again.',

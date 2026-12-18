@@ -156,8 +156,14 @@ export function contactDisplayName(contact: RawContact): string {
 }
 
 export function mapCompanyProfile(raw: RawAccount, planName: string | null): CompanyProfile {
-  return { id: raw.id, companyName: raw.account_name, planName };
+  // The address a line at a time, as far as one is held; a part that is not held is left out.
+  const cityLine = [raw.city, raw.state_or_province, raw.postal_code].map(emptyToNull).filter((part): part is string => part !== null).join(', ');
+  const address = [emptyToNull(raw.street), cityLine === '' ? null : cityLine, emptyToNull(raw.country)].filter((line): line is string => line !== null);
+  return { id: raw.id, companyName: raw.account_name, planName, ...(address.length > 0 ? { address } : {}) };
 }
+
+/** What kind of movement a ledger entry is. */
+export const transactionKindOf = (action: string): TransactionKind => TRANSACTION_KINDS[action] ?? 'other';
 
 // --- Accounts ---------------------------------------------------------------
 
