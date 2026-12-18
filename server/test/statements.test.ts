@@ -203,6 +203,12 @@ test('A PERIOD THAT CANNOT BE USED is refused and says which part: not dates, th
   for (const currency of ['EU', 'EURO', 'E1R', '', 'everything']) await refused(currency, '2026-11-01', today, ['currency']);
   await refused('EUR', '2026-11-01', today, ['format'], 'pdf');
   await refused('EUR', '2026-11-01', today, ['format'], 'xlsx');
+  // What was typed is on record cut down to letters, digits and dashes: a tag does not fit in the log.
+  await refused('EUR', encodeURIComponent('<script>'), today, ['from']);
+  await refused(encodeURIComponent('<b>'), '2026-11-01', today, ['currency']);
+  const recorded = (await audit()).filter((entry) => entry.outcome === 'failure');
+  assert.ok(recorded.some((entry) => entry.detail.from === 'script') && recorded.some((entry) => entry.detail.currency === 'b'));
+  assert.ok(!recorded.some((entry) => /[<>]/.test(JSON.stringify(entry.detail))));
   // A single day, and today, are periods like any other.
   assert.equal((await get(token, 'EUR', today, today)).status, 200);
   // The span is a setting.
@@ -283,13 +289,19 @@ test('A LONG PERIOD IS COMPLETE OR REFUSED, never cut short: every page of the p
   // THE BOUND: one entry too many is refused. Nothing is issued, and the refusal is on record.
   await h.close();
   h = await start({ statementMaxEntries: 5 });
-  for (const [email, receive] of [[AMIRA, (reference: string) => h.providerA.account(A).receive({ currency: 'USD', amount: '1.00', reference })], [BEN, (reference: string) => h.providerB.receive(B, { currency: 'USD', amount: '1.00', reference })]] as const) {
+  for (const [email, receiveIn] of [[AMIRA, (currency: string, reference: string) => h.providerA.account(A).receive({ currency, amount: '1.00', reference })], [BEN, (currency: string, reference: string) => h.providerB.receive(B, { currency, amount: '1.00', reference })]] as const) {
+    const receive = (reference: string) => receiveIn('USD', reference);
     const { secret } = await h.activate(email);
     h.clock.advance(DAY);
     const day0 = day(h.clock.now);
     for (let index = 0; index < 5; index += 1) receive(`R-${index}`);
     let { token } = await again(email, secret);
     assert.equal((await statementsOf(token, 'USD', day0, day0))[0]?.lines.length, 5, 'exactly at the bound: issued whole');
+    // THE BOUND IS ON THE WHOLE ANSWER: two accounts that each fit do not fit together.
+    for (let index = 0; index < 3; index += 1) receiveIn('EUR', `E-${index}`);
+    assert.equal((await statementsOf(token, 'EUR', day0, day0))[0]?.lines.length, 3);
+    const together = await get(token, 'all', day0, day0);
+    assert.deepEqual([together.status, reasonOf(together), Object.keys(together.json)], [400, 'statement_too_long', ['error']], 'all accounts together: refused whole');
     receive('R-5');
     const refused = await get(token, 'USD', day0, day0);
     assert.deepEqual([refused.status, reasonOf(refused), Object.keys(refused.json)], [400, 'statement_too_long', ['error']], 'refused, with no statement and no part of one');
@@ -298,6 +310,13 @@ test('A LONG PERIOD IS COMPLETE OR REFUSED, never cut short: every page of the p
     ({ token } = await again(email, secret));
     assert.equal(reasonOf(await get(token, 'all', day(h.clock.now - 40 * DAY), day0)), 'statement_too_long');
     assert.ok((await audit()).some((entry) => entry.outcome === 'failure' && entry.detail.reason === 'statement_too_long' && entry.actor.label === email));
+    // REFUSED BEFORE IT IS READ: the provider says how many there are on the first page, and no second page is asked for.
+    for (let index = 0; index < 450; index += 1) receive(`M-${index}`);
+    ({ token } = await again(email, secret));
+    const seen = email === AMIRA ? h.providerA.seen : h.providerB.seen;
+    const before = seen.length;
+    assert.equal(reasonOf(await get(token, 'USD', day0, day0)), 'statement_too_long');
+    assert.equal(seen.slice(before).filter((request) => /transactions\/find|activity\/ledger/.test(request.path)).length, 1, 'one page was enough to know');
   }
 });
 
@@ -366,8 +385,17 @@ test('AN EXCHANGE is described from the CLIENT’s side only: what was sold or b
   await h.stores.revenue.mutate(record.key, (current) => (current ? { ...current, mismatch: true } : current));
   const mismatched = (await statementsOf(token, 'EUR', today, today))[0]?.lines.find((line) => line.type === 'exchange');
   assert.deepEqual([mismatched?.exchange, mismatched?.heading, mismatched?.moneyIn], [null, 'Exchange', bought?.moneyIn]);
+  // (So is one whose record never reached "booked".)
+  await h.stores.revenue.mutate(record.key, (current) => (current ? { ...current, mismatch: false, status: 'failed' } : current));
+  assert.equal((await statementsOf(token, 'EUR', today, today))[0]?.lines.find((line) => line.type === 'exchange')?.exchange, null);
   await h.stores.revenue.delete(record.key);
   assert.equal((await statementsOf(token, 'GBP', today, today))[0]?.lines.find((line) => line.type === 'exchange')?.exchange, null);
+  // ANOTHER COMPANY's record is never read for this one, even one that names the same conversion.
+  await h.stores.revenue.mutate('another-company:planted', () => ({ ...record, key: 'another-company:planted', companyId: 'another-company', clientRate: '9.9999' }));
+  const withForeign = await get(token, 'GBP', today, today);
+  assert.equal((withForeign.json.statements as Statement[])[0]?.lines.find((line) => line.type === 'exchange')?.exchange, null);
+  assert.ok(!JSON.stringify(withForeign.json).includes('9.9999'));
+  await h.stores.revenue.delete('another-company:planted');
   // The other provider: an exchange there is described the same way.
   const ben = await signedIn(BEN);
   const quoteB = await h.call('POST', '/v1/quotes', { token: ben.token, body: { kind: 'spot', sellCurrency: 'GBP', buyCurrency: 'EUR', amount: '1000.00', fixedSide: 'sell' } });

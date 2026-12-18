@@ -257,7 +257,7 @@ npx expo export -p web   # static web build in dist/
 
 cd server
 npm run typecheck
-npm test                 # node:test, 441 tests (about ten minutes; two-person mode is the harness default, and the ops console file also runs in single-person mode)
+npm test                 # node:test, 460 tests (about ten minutes; two-person mode is the harness default, and the ops console file also runs in single-person mode)
 npm run test:single      # the same suite with single-person mode as the harness default
 ```
 
