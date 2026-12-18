@@ -8,9 +8,13 @@
  * changed. `expo-local-authentication` is asked one thing only: whether the phone has a face or a fingerprint
  * reader, for the wording.
  *
- * Neither module exists in Expo Go or on the web. They are loaded here, inside try/catch, the first time they are
- * needed: where they are missing this is `noDeviceKeyStore`, and nothing else in the app changes.
+ * The key module does not exist in Expo Go or on the web. Its JavaScript throws as it loads when the native half is
+ * missing, and in a development bundle Metro reports that as an uncaught error (a red screen) BEFORE a try/catch
+ * around the `require` can see it. So the native half is looked for first, with Expo's own check that returns null
+ * instead of throwing, and the library is only loaded when it is there. Where it is missing this is
+ * `noDeviceKeyStore`, and nothing else in the app changes.
  */
+import { requireOptionalNativeModule } from 'expo';
 import { Platform } from 'react-native';
 
 import { base64Url, utf8Bytes } from '@/lib/sha256';
@@ -29,6 +33,11 @@ function load<T>(get: () => T): T | null {
   }
 }
 
+/** Whether this build holds the native half of a module, asked in the one way that cannot throw or raise a red screen. */
+function hasNative(name: string): boolean {
+  return load(() => requireOptionalNativeModule(name)) != null;
+}
+
 /** The library's own error classes, by name (an error from native code may not be an instance of the class this bundle holds). */
 function problemOf(error: unknown): DeviceKeyProblem {
   const name = error instanceof Error ? error.name : '';
@@ -40,11 +49,12 @@ function problemOf(error: unknown): DeviceKeyProblem {
 
 export function createNativeDeviceKeyStore(): DeviceKeyStore {
   if (Platform.OS !== 'ios' && Platform.OS !== 'android') return noDeviceKeyStore;
+  if (!hasNative('ExpoSecureEnvironment')) return noDeviceKeyStore;
   // eslint-disable-next-line @typescript-eslint/no-require-imports -- deliberate: absent in Expo Go
   const secure = load(() => require('@animo-id/expo-secure-environment') as SecureEnvironment);
   if (!secure) return noDeviceKeyStore;
-  // eslint-disable-next-line @typescript-eslint/no-require-imports -- deliberate: absent in Expo Go
-  const local = load(() => require('expo-local-authentication') as LocalAuthentication);
+  // eslint-disable-next-line @typescript-eslint/no-require-imports -- deliberate: only when its native half is there
+  const local = hasNative('ExpoLocalAuthentication') ? load(() => require('expo-local-authentication') as LocalAuthentication) : null;
   /** Biometrics only (never the passcode), and gone if the phone's biometrics change. In hardware: the TEE at least. */
   const keyOptions = { userAuthentication: { methods: ['biometric'] as ['biometric'], invalidateOnBiometricChange: true }, minimumKeyStorage: 'trustedEnvironment' as const, preferStrongBox: true };
   return {

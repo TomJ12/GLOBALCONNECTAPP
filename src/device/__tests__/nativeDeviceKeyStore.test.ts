@@ -28,14 +28,21 @@ const secure = {
 };
 const local = { supportedAuthenticationTypesAsync: jest.fn(async () => [2]) };
 
+/** How many times the key library's own JavaScript was loaded with its native half missing (it must be never). */
+let loadedWithoutNative = 0;
+
 function load(platform: string, withModules = true) {
   jest.resetModules();
+  loadedWithoutNative = 0;
   jest.doMock('react-native', () => ({ Platform: { OS: platform } }));
+  // Expo's own check: the native half is there, or null. It never throws.
+  jest.doMock('expo', () => ({ requireOptionalNativeModule: (name: string) => (withModules && /^Expo(SecureEnvironment|LocalAuthentication)$/.test(name) ? {} : null) }));
   if (withModules) {
     jest.doMock('@animo-id/expo-secure-environment', () => secure);
     jest.doMock('expo-local-authentication', () => local);
   } else {
     jest.doMock('@animo-id/expo-secure-environment', () => {
+      loadedWithoutNative += 1;
       throw new Error('Cannot find native module ExpoSecureEnvironment');
     });
   }
@@ -45,6 +52,7 @@ function load(platform: string, withModules = true) {
 }
 
 afterEach(() => {
+  jest.dontMock('expo');
   jest.dontMock('react-native');
   jest.dontMock('@animo-id/expo-secure-environment');
   jest.dontMock('expo-local-authentication');
@@ -117,6 +125,12 @@ describe('the real key store (native modules stood in for)', () => {
       expect(await absent.isAvailable()).toBe(false);
       await expect(absent.sign('k', 'm', 'p')).rejects.toMatchObject({ problem: 'unavailable' });
     }
+    // In Expo Go the native half is missing. The library's own JavaScript must then never be loaded at all: loading
+    // it throws, and Metro shows that as a red "Uncaught Error" screen even though the throw is caught here.
+    load('ios', false);
+    expect(loadedWithoutNative).toBe(0);
+    load('android', false);
+    expect(loadedWithoutNative).toBe(0);
     expect(noDeviceKeyStore).toBeDefined();
     secure.isUserAuthenticationAvailable.mockReturnValueOnce(false);
     expect(await load('ios').isAvailable()).toBe(false);
