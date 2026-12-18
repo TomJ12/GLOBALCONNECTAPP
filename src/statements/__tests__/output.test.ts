@@ -43,11 +43,16 @@ class File {
 const fileSystem = { File, Paths: { cache: { uri: 'file:///cache' } } };
 const asset = { Asset: { fromModule: jest.fn(() => ({ downloadAsync: async () => ({ localUri: 'file:///cache/logo.png' }) })) } };
 
+const wronglyLoaded: string[] = [];
+
 function load(platform: string, present: string[]) {
   jest.resetModules();
   jest.doMock('react-native', () => ({ Platform: { OS: platform } }));
   jest.doMock('expo', () => ({ requireOptionalNativeModule: (name: string) => (present.includes(name) ? {} : null) }));
   const missing = (name: string) => () => {
+    // (Recorded as well as thrown: a try/catch in the code would hide the throw, but in a build without the
+    // module the mere attempt is what raises the red screen.)
+    wronglyLoaded.push(name);
     throw new Error(`${name} was loaded although its native half is missing`);
   };
   jest.doMock('expo-print', present.includes('ExpoPrint') ? () => print : missing('expo-print'));
@@ -62,6 +67,7 @@ afterEach(() => {
   for (const name of ['react-native', 'expo', 'expo-print', 'expo-sharing', 'expo-file-system', 'expo-asset']) jest.dontMock(name);
   jest.clearAllMocks();
   files.length = 0;
+  wronglyLoaded.length = 0;
 });
 
 describe('getting a statement out of the app (native modules stood in for)', () => {
@@ -103,6 +109,7 @@ describe('getting a statement out of the app (native modules stood in for)', () 
     const html = print.printToFileAsync.mock.calls[0]?.[0].html as string;
     expect(html).not.toContain('<img');
     expect(html).toContain('<div class="brand">Global Connect</div>');
+    expect(wronglyLoaded).toEqual([]);
     expect(sharing.shareAsync).toHaveBeenCalledWith('file:///cache/Print/abc.pdf', expect.objectContaining({ mimeType: 'application/pdf' }));
   });
 

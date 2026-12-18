@@ -87,6 +87,14 @@ describe('the sums of a statement (decimal, exact)', () => {
     const swapped = good();
     [swapped.entries[0], swapped.entries[1]] = [swapped.entries[1] as LedgerEntry, swapped.entries[0] as LedgerEntry];
     expect(problemOf(() => buildStatement(input(swapped)))).toMatch(/order|balance/);
+    // (Out of order with balances that still follow: only the times are the wrong way round.)
+    const backwards = good();
+    const [first, second] = [backwards.entries[0] as LedgerEntry, backwards.entries[1] as LedgerEntry];
+    [first.postedAt, second.postedAt] = [second.postedAt, first.postedAt];
+    expect(problemOf(() => buildStatement(input(backwards)))).toBe('order');
+    // (Nothing moved, or moved backwards, with balances that agree with it: still not an entry.)
+    expect(problemOf(() => buildStatement(input(ledgerOf('EUR', '100.00', [['credit', '0.00']]))))).toBe('amount');
+    expect(problemOf(() => buildStatement(input(ledgerOf('EUR', '100.00', [['credit', '-10.00']]))))).toBe('amount');
     expect(problemOf(() => buildStatement(input(change(0, { postedAt: new Date(londonDayStart('2026-11-17') - 1).toISOString() }))))).toBe('outside_period');
     expect(problemOf(() => buildStatement(input(change(2, { postedAt: new Date(londonDayStart('2026-12-18')).toISOString() }))))).toBe('outside_period');
     expect(problemOf(() => buildStatement(input(change(2, { postedAt: new Date(londonDayStart('2026-12-18') - 1).toISOString() }))))).toBe('none');
@@ -109,6 +117,8 @@ describe('the sums of a statement (decimal, exact)', () => {
     expect(tampered((copy) => ((copy.lines[1] as Statement['lines'][number]).moneyOut = '6.00'))).toBe('balance');
     expect(tampered((copy) => ((copy.lines[1] as Statement['lines'][number]).moneyIn = '5.00'))).toBe('amount');
     expect(tampered((copy) => copy.lines.pop())).toBe('totals');
+    // (Both totals raised by the same amount: closing still equals opening + in − out, but they are not the sums of the lines.)
+    expect(tampered((copy) => ([copy.moneyIn, copy.moneyOut] = ['11.00', '6.00']))).toBe('totals');
   });
 
   it('names each kind of line plainly, and describes an exchange only when it is told the client’s terms', () => {
@@ -249,7 +259,7 @@ const SAMPLE = (): Statement =>
 
 describe('the spreadsheet (CSV)', () => {
   it('a cell that would be a formula is made text; quotes are doubled; a line break cannot split a row', () => {
-    for (const dangerous of ['=1+1', '+1', '-1', '@SUM(A1)', '\t=1', '\r=1', '=HYPERLINK("http://x","y")', "=cmd|' /C calc'!A0", '  =1+1', ' -5', '\n=1']) {
+    for (const dangerous of ['=1+1', '+1', '-1', '@SUM(A1)', '\t=1', '\r=1', '\tSUM(A1)', '=HYPERLINK("http://x","y")', "=cmd|' /C calc'!A0", '  =1+1', ' -5', '\n=1']) {
       const cell = csvCell(dangerous);
       expect(cell.startsWith(`"'`)).toBe(true);
       expect(cell).not.toMatch(/[\r\n]/);
@@ -372,6 +382,10 @@ describe('the statement document (one HTML template)', () => {
     // The words are all there, as words.
     for (const escaped of ['&lt;script&gt;alert(1)&lt;/script&gt;', '&quot;&gt;&lt;img src=x onerror=alert(1)&gt;', '&#39;;alert(1);//', '&lt;/td&gt;&lt;/tr&gt;&lt;/table&gt;&lt;h1&gt;x&lt;/h1&gt;', '&amp;lt;already&amp;gt; &amp; more', '&#96;backtick&#96;', 'javascript:alert(1)', '&lt;b&gt;Holder&lt;/b&gt; &amp; Co', '&lt;i&gt;1&lt;/i&gt; &quot;Quote&quot; Street', '&lt;u&gt;IBAN&lt;/u&gt;', 'GC-&lt;ST&gt;', '[&lt;DISCLOSURE&gt; &amp; &quot;more&quot;]']) expect(body).toContain(escaped);
     expect(body).not.toContain('\u0000');
+    // (The title of the page too, were a currency ever not a code.)
+    const titled = statementHtml([{ ...statement, currency: '</title><script>alert(1)</script>' }]);
+    expect(titled).not.toMatch(/<script/i);
+    expect(titled).toContain('<title>Statement &lt;/title&gt;&lt;script&gt;');
     expect(escapeHtml(`<&>"'\``)).toBe('&lt;&amp;&gt;&quot;&#39;&#96;');
     expect(escapeHtml(null)).toBe('');
     // A logo is embedded or it is not there: a URL to load is never put in the document.
