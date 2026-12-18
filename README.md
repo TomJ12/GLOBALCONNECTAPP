@@ -376,10 +376,42 @@ Rules the code follows:
 - Queries retry once for retryable errors. **Mutations never retry and are never queued
   offline.**
 
+### Appearance: light and dark
+
+The whole app has a light and a dark appearance. **One source:** `src/theme/index.ts`
+holds two palettes with the same tokens (light as it was; dark from the approved
+designs: ground `#0B1220`, card `#141E33`, raised `#1B2842`, line `#263550`, ink
+`#F1F5F9`, muted `#9FB0C8`, link and active `#93C5FD`, green `#4ADE80` on `#0F3A26`,
+amber `#FBBF24` on `#3B2A0A` with line `#7C5A12`; red, fields and the strongest surface
+chosen to match). The primary button is the same blue with white text in both. No
+component writes a colour: each reads the palette in force with `useColors()` and builds
+its styles from it with `useThemedStyles(makeStyles)`, so a change repaints at once.
+
+- **Which one:** the phone's own setting by default; Settings → Appearance offers
+  "Match this phone", "Light" and "Dark". The choice is kept on the device in plain
+  storage (`gc.appearance.v1`; it is not a secret and not the account's, so it survives
+  sign-out; nothing is stored while it is the default). `app.json` has
+  `userInterfaceStyle: automatic`, without which a phone always reports "light".
+- **The same in both:** the sign-in, activation and recovery screens and the navy result
+  screens. Their tokens have one value.
+- **The status bar and the tab bar** follow. A QR code stays black on white.
+- **Contrast.** `TEXT_PAIRS` in the theme file lists every text-on-surface pair the app
+  uses; a test computes each one's WCAG contrast in both palettes and fails under 4.5:1
+  (3:1 for pairs only ever used at 24 px or more). Status is never told by colour alone:
+  the icons, ticks and labels are unchanged.
+- **Guards** (`src/theme/__tests__/theme.test.tsx`): a hex, rgb or hsl literal anywhere in
+  `src/` outside the theme file fails (allowed besides it: `statements/template.ts`, the
+  printed statement, which is black on white paper whatever the app shows); nothing but
+  the theme imports a palette directly; every screen and dialog is rendered in light and
+  in dark and must contain nothing that only the other palette has.
+
+Not seen on a phone: the tests check tokens and render trees, not pixels. The mock-ups
+were followed for colour; the existing layouts were kept (cards gain a 1 px line in dark,
+as drawn; in light the line is the card's own white).
+
 ### Result screens, motion and haptics
 
-Only the RESULT of an exchange or a payment is navy (`src/components/result/`); the rest of the app is light and
-there is no dark mode. Which picture a payment's result gets is decided in one function,
+Only the RESULT of an exchange or a payment is navy (`src/components/result/`), in both appearances. Which picture a payment's result gets is decided in one function,
 `paymentVisual` (`src/lib/paymentVisual.ts`), from the state the backend reported and nothing else:
 
 | Picture | When |
@@ -1178,6 +1210,75 @@ client's terms is **not counted** in the totals and is listed by itself.
   market data. `MOCK_MOVING_RATES=0` turns it off. The in-app demo (no server) keeps
   fixed sample rates and has no margin: it shows one rate for both directions.
 
+### Statements
+
+A statement of one currency account for a period: opening balance, each transaction
+(date; "Payment received", "Payment sent", "Exchange", "Fee", or "Money in" / "Money out"
+for any other kind a provider returns; then who, the reference and Global Connect's own
+reference), money in, money out, a running balance, the closing balance and the totals.
+
+`GET /v1/statements?currency=EUR&from=YYYY-MM-DD&to=YYYY-MM-DD` returns
+`{statements: [...]}`: the statement as JSON, **the one source of truth**. `currency=all`
+returns one per currency account. `&format=csv` returns the same statements as a
+spreadsheet. The PDF is not made here: there is no PDF library and no headless browser
+on the server. The app prints it on the device from the JSON (see "In the app").
+
+- **The sums are exact or nothing is issued.** `src/statements/build.ts` (one pure
+  function, used by the server and by the in-app demo) works in big.js on decimal
+  strings: every amount is positive and no finer than the currency (0, 2 or 3 decimals);
+  each entry's balance must be the balance before it plus or minus its amount; so the
+  closing balance is opening + in − out and is the last running balance. A ledger that
+  fails any check is **refused** (`502 server / statement_unreconciled`, the reason in
+  the log, the refusal in the audit log). The app runs the same check on what arrives.
+- **The period** is whole days in **London**, both included: 23:59:59 London time on the
+  last day is in, 00:00:00 the next day is not, on the two clock-change days as well.
+  London's clock is computed by its rule (`src/statements/period.ts`), the same on a
+  phone and a server whatever time zone either is set to; a test compares it with the
+  platform's own `Europe/London` for every day of five years. `from` ≤ `to`, not in the
+  future, at most `STATEMENT_MAX_MONTHS` (12).
+- **Complete or refused.** `ProviderClient.getLedger` reads **every page** of the period
+  from the provider, oldest first, with the balance after each entry and the balance at
+  the start. More than `STATEMENT_MAX_ENTRIES` (5000) in one request (all accounts
+  together) is refused (`400 validation / statement_too_long`), never cut short.
+- **Never the provider's rate, the margin or what Global Connect earns.** An exchange line
+  is described from **this server's own record** of the client's side of the trade
+  (`RevenueRecord`: what they sold and bought, and their rate), found by the conversion's
+  id. Nothing a provider says about a rate is copied into a statement. An exchange with
+  no such record, or whose booking differed from the quote, is printed as an exchange
+  that moved that amount, with its reference and **no rate**. The forbidden-word scan
+  that every client response goes through in the tests covers this route and its CSV.
+- **The header** is Global Connect's name, address, phone and email from one file
+  (`src/config/issuer.ts`). **The account holder** is the company's name, and the address
+  and account numbers **as far as the provider holds them**: a line that is not held is
+  left out, never filled with a placeholder. The regulatory wording is still the
+  bracketed placeholder from `src/config/disclosures.ts`.
+- **CSV:** UTF-8 with a byte-order mark, CR LF, every cell quoted, columns in a fixed
+  order (`statement_reference … balance`, see `src/statements/csv.ts`), dates
+  dd/mm/yyyy. A cell of text that begins with `=`, `+`, `-`, `@`, a tab or a carriage
+  return (after any leading spaces) is given a leading apostrophe, so a payee named
+  `=HYPERLINK(...)` opens as words. Amounts are never negative (money out has its own
+  column).
+- **Who:** any signed-in member of the company with a company selected: the same people
+  who can already see its activity. No fresh code: nothing moves. Counted per person
+  (`STATEMENTS_PER_MINUTE`, 30): each one reads a whole period from the provider.
+- **On record:** every request is an audit entry `client.statement.download` with who,
+  the company, the currency, the period, the format and, on success, the statement
+  references (which are printed on the document). Never a figure or a counterparty.
+- Each statement carries a reference (`GC-ST-YYYYMMDD-XXXXXXXX`) and when it was made.
+
+**Staff** can view the same statement from a company's page in the ops console
+(`GET /ops/companies/:id/statement?currency=&from=&to=`): the same service, the same
+checks, printed server-side by the same template with everything escaped, as a whole
+document served under its own content-security policy (`default-src 'none'` and its one
+style block allowed by hash; no script, no image). Each view is audited
+(`ops.company.statement.view`). It is read-only and gives staff no new power.
+
+**Not verified here:** the real PDF on a phone (the print engine's page breaks, the
+share sheet, the file name) and the browser's print view. The template is tested as
+text: its escaping, its structure, the CSS rules that repeat the table header on each
+page (`thead { display: table-header-group }`), keep a row whole and start each
+account on a new page.
+
 ### Rate alerts and notifications
 
 **Rate alerts are kept and checked by the server** (`server/src/alerts/service.ts`).
@@ -1335,6 +1436,18 @@ them.
 - Sign-out revokes the session on the server, clears cached data and deletes that user's
   saved rate alerts. The one thing that can remain on the device is the pending record of
   a money movement whose outcome is still unknown (key and signature, per user).
+- **Statements** (Settings → Documents → Statements): account pills including "All",
+  This month / Last month / Custom (typed day/month/year), a summary read from the
+  statement itself, PDF or Spreadsheet (CSV), Download. **The PDF is made on the device**
+  from the statement JSON by one HTML template (`src/statements/template.ts`, a pure
+  function, everything escaped, the logo embedded) with `expo-print`, given a file name
+  with `expo-file-system` and handed to the share sheet with `expo-sharing`. All three
+  are standard Expo modules and are in Expo Go; each one's native half is looked for
+  before the library is loaded, so a build without one says "cannot be made on this
+  device" instead of crashing. On the web the same document opens in the browser's
+  print view and the spreadsheet downloads as a file. "All" is one PDF with a section
+  per currency, each on a new page. The in-app demo makes the same statement JSON from
+  its sample data with the same builder, so this can be tried in Expo Go without a server.
 - After 2 minutes in the background (`INACTIVITY_LOCK_MS`) the app signs out. There is no
   device unlock that brings a session back: on a phone its owner has registered (see
   "Biometric sign-in on a registered phone") the phone's check starts a **new** session
@@ -2245,6 +2358,10 @@ Nothing was tested against a live or sandbox API. Known approximations:
 | Payment `reason` | Required by the provider; the app sends the reference until the product decides what to ask. |
 | Mock pricing | Sample mid rate, no spread, bid = offer. |
 | `bank_name` on funding accounts | Deliberately not mapped, because it would show the provider's name. |
+| Ledger for statements | `/v2/transactions/find` filtered by `currency`, `created_at_from`, `created_at_to`, ordered by `created_at` ascending, 100 a page, every page read; each row's `balance_amount` is used as the balance after it. **These filter names were written from memory of the public spec and were not re-checked this round.** Whether `created_at_to` includes the instant it names is assumed (the adapter asks up to one millisecond before the end and filters again itself). Entries that share a timestamp are trusted to come back in posting order; if they do not, the balances will not follow and the statement is refused rather than issued wrong. |
+| Who sent an inbound payment | `GET /v2/transactions/sender/{entity_id}`, one call per inbound entry (six at a time), taking the name before the first semicolon of `sender` and `additional_information` as the payer's reference. **From memory of the public spec; unverified.** A long period with many inbound payments means many calls. A sender that cannot be read is left unnamed. |
+| Who was paid | The payments of that currency from `/v2/payments/find` (up to 50 pages) joined to the payee list by id. A payment beyond that cap would be listed without its payee's name. |
+| Account holder's address | `street`, `city`, `state_or_province`, `postal_code`, `country` of `/v2/accounts/current`, where present. **From memory; unverified.** The mock's sample company has a made-up address. |
 
 ### Provider B (Equals-shaped)
 
@@ -2258,6 +2375,7 @@ invented**, and marked line by line in `server/src/providers/equals/raw.ts`:
 | `POST /v2/orders/quote` request and response (`quoteRequestId`, `orderId`, `settlement`, `quote`), 12-second validity | listing recipients (`GET /v2/recipients`) |
 | `POST /v2/orders/trade` `{orderId, quoteRequestId}` | single-currency payment orders, listing and looking up orders |
 | `POST /v2/recipients/validate`, then `/v2/recipients/{id}/confirm` → `AUTHORISED` | account activity, indicative rates, the error body |
+| | **the ledger for statements** (`GET /v2/activity/ledger?currencyCode=&from=&to=`: rows oldest first with `balanceAfter`, `counterpartyName`, `orderId`, and `openingBalance`): entirely invented; the real API's way of giving a running balance and a statement period was not read. No address is modelled, so provider B's statements print none |
 | `Authorization: ApiKey …`, amounts as JSON numbers, `YYYYMMDD` dates | idempotency (the docs read did not mention any; the mock treats a repeated order id / client reference as the same order) |
 
 Nothing was tested against a live or sandbox API. Provider B's capabilities here (no
