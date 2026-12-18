@@ -2,6 +2,7 @@ import createQr from 'qrcode-generator';
 import { useMemo } from 'react';
 import { View } from 'react-native';
 import Svg, { Path, Rect } from 'react-native-svg';
+import { useColors } from '@/theme';
 
 /** Modules of white space around the code, as the QR standard asks for. */
 const QUIET_ZONE = 4;
@@ -26,12 +27,13 @@ export function qrPath(value: string): { path: string; size: number } {
  * Always black on white, whatever the screen's colours, so cameras can read it.
  */
 export function QrCode({ value, size = 220, accessibilityLabel }: { value: string; size?: number; accessibilityLabel: string }) {
+  const colors = useColors();
   const qr = useMemo(() => qrPath(value), [value]);
   return (
     <View accessible accessibilityRole="image" accessibilityLabel={accessibilityLabel} style={{ width: size, height: size }} testID="qr-code">
       <Svg width={size} height={size} viewBox={`0 0 ${qr.size} ${qr.size}`}>
-        <Rect x={0} y={0} width={qr.size} height={qr.size} fill="#FFFFFF" />
-        <Path d={qr.path} fill="#000000" />
+        <Rect x={0} y={0} width={qr.size} height={qr.size} fill={colors.qrGround} />
+        <Path d={qr.path} fill={colors.qrInk} />
       </Svg>
     </View>
   );

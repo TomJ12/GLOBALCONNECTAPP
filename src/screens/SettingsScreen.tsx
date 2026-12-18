@@ -7,6 +7,7 @@ import { StyleSheet, Switch, View } from 'react-native';
 import { getAuthClient, isMockBackend, resetSampleData } from '@/api';
 import { toProviderError } from '@/api/errors';
 import { FORCED_ERRORS, FORCED_ERROR_LABELS, type ForcedError } from '@/api/mockControls';
+import { AppearanceCard } from '@/components/AppearanceCard';
 import { AppText } from '@/components/AppText';
 import { DetailRow } from '@/components/Bits';
 import { Button } from '@/components/Button';
@@ -24,7 +25,7 @@ import { confirmAction } from '@/lib/confirmAction';
 import { useDevSettings } from '@/state/devSettings';
 import { useSession } from '@/state/session';
 import { showToast } from '@/state/toast';
-import { colors, radii, spacing } from '@/theme';
+import { radii, spacing, useColors, useThemedStyles, type Palette } from '@/theme';
 
 const LATENCIES = [0, 350, 1500, 5000];
 const FAILURE_RATES = [0, 0.1, 0.5, 1];
@@ -35,6 +36,8 @@ function withCurrent(values: number[], current: number): number[] {
 }
 
 function DeveloperPanel() {
+  const colors = useColors();
+  const styles = useThemedStyles(makeStyles);
   const controls = useDevSettings((state) => state.controls);
   const setControls = useDevSettings((state) => state.setControls);
   const resetControls = useDevSettings((state) => state.resetControls);
@@ -131,6 +134,7 @@ function DeveloperPanel() {
 }
 
 export function SettingsScreen() {
+  const colors = useColors();
   const router = useRouter();
   const session = useSession((state) => state.session);
   const signOut = useSession((state) => state.signOut);
@@ -179,6 +183,7 @@ export function SettingsScreen() {
           <Card padded={false}>
             <DetailRow label="Signed in as" value={session.user.email || session.user.displayName} />
           </Card>
+          <AppearanceCard />
           <DeviceSignInCard />
           {getAuthClient().selfService ? <Button variant="secondary" label="Security: password, recovery codes, sessions" onPress={() => router.push('/security')} testID="open-security" /> : null}
           {getAuthClient().signOutEverywhere ? (
@@ -210,7 +215,7 @@ export function SettingsScreen() {
   );
 }
 
-const styles = StyleSheet.create({
+const makeStyles = (colors: Palette) => StyleSheet.create({
   devPanel: {
     gap: spacing.md,
     padding: spacing.lg,

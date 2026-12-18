@@ -4,12 +4,13 @@ import type { ReactNode } from 'react';
 import { Pressable, StyleSheet, View } from 'react-native';
 
 import { showToast } from '@/state/toast';
-import { colors, radii, sizes, spacing } from '@/theme';
+import { radii, sizes, spacing, useColors, useThemedStyles, type Palette } from '@/theme';
 
 import { AppText, type TextTone } from './AppText';
 
 /** Initials in a circle. */
 export function Avatar({ name, size = 40 }: { name: string; size?: number }) {
+  const styles = useThemedStyles(makeStyles);
   const initials = name
     .split(/\s+/)
     .filter(Boolean)
@@ -27,6 +28,8 @@ export function Avatar({ name, size = 40 }: { name: string; size?: number }) {
 
 /** Round icon holder used in activity rows and quick actions. */
 export function IconCircle({ children, tone = 'tint', size = 40 }: { children: ReactNode; tone?: 'tint' | 'positive' | 'neutral' | 'warning'; size?: number }) {
+  const colors = useColors();
+  const styles = useThemedStyles(makeStyles);
   const backgroundColor =
     tone === 'positive' ? colors.positiveBg : tone === 'neutral' ? colors.background : tone === 'warning' ? colors.warningBg : colors.tint;
   return <View style={[styles.avatar, { width: size, height: size, borderRadius: size / 2, backgroundColor }]}>{children}</View>;
@@ -34,17 +37,19 @@ export function IconCircle({ children, tone = 'tint', size = 40 }: { children: R
 
 export type PillTone = 'tint' | 'positive' | 'warning' | 'neutral' | 'danger';
 
-const PILL: Record<PillTone, { bg: string; fg: TextTone; border?: string }> = {
+const pillOf = (colors: Palette): Record<PillTone, { bg: string; fg: TextTone; border?: string }> => ({
   tint: { bg: colors.tint, fg: 'tint' },
   positive: { bg: colors.positiveBg, fg: 'positive' },
   warning: { bg: colors.warningBg, fg: 'warning', border: colors.warningBorder },
   neutral: { bg: colors.background, fg: 'muted', border: colors.hairline },
   danger: { bg: colors.dangerBg, fg: 'danger' },
-};
+});
 
 /** Small status label. Always text, so meaning never depends on its colour. */
 export function Pill({ label, tone = 'tint' }: { label: string; tone?: PillTone }) {
-  const palette = PILL[tone];
+  const colors = useColors();
+  const styles = useThemedStyles(makeStyles);
+  const palette = pillOf(colors)[tone];
   return (
     <View style={[styles.pill, { backgroundColor: palette.bg }, palette.border ? { borderWidth: 1, borderColor: palette.border } : null]}>
       <AppText variant="label" tone={palette.fg} maxFontSizeMultiplier={1.3}>
@@ -60,6 +65,7 @@ export function SampleDataPill() {
 }
 
 export function SectionHeader({ title, action }: { title: string; action?: { label: string; onPress: () => void; accessibilityLabel?: string } }) {
+  const styles = useThemedStyles(makeStyles);
   return (
     <View style={styles.sectionHeader}>
       <AppText variant="title" accessibilityRole="header" style={styles.grow}>
@@ -96,6 +102,8 @@ export interface ListRowProps {
 
 /** A row in a list card. Pressable when `onPress` is given. */
 export function ListRow({ leading, title, subtitle, trailing, onPress, accessibilityLabel, accessibilityHint, showChevron, testID }: ListRowProps) {
+  const colors = useColors();
+  const styles = useThemedStyles(makeStyles);
   const content = (
     <>
       {leading}
@@ -134,6 +142,7 @@ export function ListRow({ leading, title, subtitle, trailing, onPress, accessibi
 
 /** Label on the left (or above), value on the right. Used on review screens. */
 export function DetailRow({ label, value, valueTone = 'default' }: { label: string; value: string; valueTone?: TextTone }) {
+  const styles = useThemedStyles(makeStyles);
   return (
     <View style={styles.detailRow} accessible accessibilityLabel={`${label}: ${value}`}>
       <AppText tone="muted" style={styles.detailLabel}>
@@ -148,6 +157,8 @@ export function DetailRow({ label, value, valueTone = 'default' }: { label: stri
 
 /** A value with a copy button, for account details. */
 export function CopyRow({ label, value, copyValue }: { label: string; value: string; copyValue?: string }) {
+  const colors = useColors();
+  const styles = useThemedStyles(makeStyles);
   const copy = async () => {
     try {
       await Clipboard.setStringAsync(copyValue ?? value);
@@ -181,6 +192,7 @@ export function CopyRow({ label, value, copyValue }: { label: string; value: str
 
 /** Horizontal progress bar. `fraction` is 0 to 1; the caller supplies the spoken description. */
 export function ProgressBar({ fraction, accessibilityLabel }: { fraction: number; accessibilityLabel: string }) {
+  const styles = useThemedStyles(makeStyles);
   const clamped = Math.min(1, Math.max(0, Number.isFinite(fraction) ? fraction : 0));
   return (
     <View
@@ -195,7 +207,7 @@ export function ProgressBar({ fraction, accessibilityLabel }: { fraction: number
   );
 }
 
-const styles = StyleSheet.create({
+const makeStyles = (colors: Palette) => StyleSheet.create({
   avatar: { backgroundColor: colors.tint, alignItems: 'center', justifyContent: 'center' },
   pill: { alignSelf: 'flex-start', paddingHorizontal: spacing.md, paddingVertical: 3, borderRadius: radii.pill },
   sectionHeader: { flexDirection: 'row', alignItems: 'center', minHeight: sizes.touchTarget, gap: spacing.md },
@@ -210,5 +222,5 @@ const styles = StyleSheet.create({
   detailValue: { flexShrink: 1, textAlign: 'right' },
   copyButton: { width: sizes.touchTarget, height: sizes.touchTarget, borderRadius: sizes.touchTarget / 2, alignItems: 'center', justifyContent: 'center', backgroundColor: colors.tint },
   progressTrack: { height: 10, borderRadius: 5, backgroundColor: colors.hairline, overflow: 'hidden' },
-  progressFill: { height: 10, borderRadius: 5, backgroundColor: colors.primary },
+  progressFill: { height: 10, borderRadius: 5, backgroundColor: colors.link },
 });

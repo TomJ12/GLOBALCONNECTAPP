@@ -8,7 +8,7 @@ import { useConfirmStore } from '@/state/confirm';
 import { useSession } from '@/state/session';
 import { useStepUpStore } from '@/state/stepUp';
 import { useToastStore } from '@/state/toast';
-import { colors, radii, spacing } from '@/theme';
+import { radii, spacing, useThemedStyles, type Palette } from '@/theme';
 
 import { AppText } from './AppText';
 import { Button } from './Button';
@@ -16,6 +16,7 @@ import { TextField } from './TextField';
 
 /** Renders the in-app confirm dialog. Mount once, at the root. */
 export function ConfirmDialogHost() {
+  const styles = useThemedStyles(makeStyles);
   const current = useConfirmStore((state) => state.current);
   const settle = useConfirmStore((state) => state.settle);
   return (
@@ -49,6 +50,7 @@ export function ConfirmDialogHost() {
  * Mount once, at the root.
  */
 export function StepUpDialogHost() {
+  const styles = useThemedStyles(makeStyles);
   const current = useStepUpStore((state) => state.current);
   const settle = useStepUpStore((state) => state.settle);
   return (
@@ -60,6 +62,7 @@ export function StepUpDialogHost() {
 
 /** One request for a code. Keyed by request, so each starts with an empty field and no error. */
 function StepUpDialog() {
+  const styles = useThemedStyles(makeStyles);
   const current = useStepUpStore((state) => state.current);
   const settle = useStepUpStore((state) => state.settle);
   const [code, setCode] = useState('');
@@ -190,6 +193,7 @@ const TOAST_MS = 2500;
 
 /** Renders short confirmations such as "Copied". Mount once, at the root. */
 export function ToastHost() {
+  const styles = useThemedStyles(makeStyles);
   const message = useToastStore((state) => state.message);
   const id = useToastStore((state) => state.id);
   const hide = useToastStore((state) => state.hide);
@@ -210,10 +214,10 @@ export function ToastHost() {
   );
 }
 
-const styles = StyleSheet.create({
+const makeStyles = (colors: Palette) => StyleSheet.create({
   backdrop: { flex: 1, backgroundColor: colors.overlay, alignItems: 'center', justifyContent: 'center', padding: spacing.xl },
   dialog: { backgroundColor: colors.card, borderRadius: radii.card, padding: spacing.xl, gap: spacing.md, width: '100%', maxWidth: 420 },
   actions: { gap: spacing.sm, marginTop: spacing.sm },
   toastWrap: { position: 'absolute', left: 0, right: 0, bottom: 96, alignItems: 'center', paddingHorizontal: spacing.xl },
-  toast: { backgroundColor: colors.navy, borderRadius: radii.pill, paddingHorizontal: spacing.xl, paddingVertical: spacing.md, maxWidth: 420 },
+  toast: { backgroundColor: colors.strong, borderRadius: radii.pill, paddingHorizontal: spacing.xl, paddingVertical: spacing.md, maxWidth: 420 },
 });

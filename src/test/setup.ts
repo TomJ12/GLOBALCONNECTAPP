@@ -86,7 +86,36 @@ jest.mock('react-native-reanimated', () => {
   };
 });
 
+/**
+ * THE PHONE'S LIGHT OR DARK SETTING. Under Node there is no phone to ask, so it is stood in for here: light,
+ * until a test says otherwise with `setPhoneScheme` (test/utils), which also tells everything that is listening,
+ * as the phone does when its owner changes the setting.
+ */
+{
+  const { Appearance } = jest.requireActual('react-native') as typeof import('react-native');
+  const state = globalThis as { __phoneScheme?: 'light' | 'dark'; __phoneSchemeListeners?: Set<(preferences: { colorScheme: 'light' | 'dark' }) => void> };
+  state.__phoneScheme = 'light';
+  state.__phoneSchemeListeners = new Set();
+  Appearance.getColorScheme = () => state.__phoneScheme ?? 'light';
+  Appearance.addChangeListener = ((listener: (preferences: { colorScheme: 'light' | 'dark' }) => void) => {
+    state.__phoneSchemeListeners?.add(listener);
+    return { remove: () => state.__phoneSchemeListeners?.delete(listener) };
+  }) as typeof Appearance.addChangeListener;
+}
+
+// (Loaded here, once: it registers its own clean-up hooks when it is first loaded, which must not happen inside a test.)
+const testingLibrary = jest.requireActual('@testing-library/react-native') as typeof import('@testing-library/react-native');
+
 // What one test told the app about a screen reader or reduce-motion is not carried into the next.
-afterEach(() => {
+afterEach(async () => {
+  // Nor is an appearance one test chose, or a phone setting it pretended.
+  await testingLibrary.act(async () => {
+    (jest.requireActual('@/state/appearance') as typeof import('@/state/appearance')).useAppearance.setState({ choice: 'system', loaded: false });
+    const phone = globalThis as { __phoneScheme?: 'light' | 'dark'; __phoneSchemeListeners?: Set<(preferences: { colorScheme: 'light' | 'dark' }) => void> };
+    if (phone.__phoneScheme !== 'light') {
+      phone.__phoneScheme = 'light';
+      phone.__phoneSchemeListeners?.forEach((listener) => listener({ colorScheme: 'light' }));
+    }
+  });
   (jest.requireActual('@/lib/motion') as { forgetAccessibilitySettingsForTests: () => void }).forgetAccessibilitySettingsForTests();
 });

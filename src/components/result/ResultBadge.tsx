@@ -51,18 +51,18 @@ export function ResultBadge({ kind, testID }: { kind: PaymentVisualKind; testID?
     >
       {kind === 'tick' ? (
         <Svg width={44} height={44} viewBox="0 0 44 44" fill="none">
-          <AnimatedPath d="M11 23l8 8 15-17" stroke="#FFFFFF" strokeWidth={4} strokeLinecap="round" strokeLinejoin="round" strokeDasharray={DASH} animatedProps={strokeProps} />
+          <AnimatedPath d="M11 23l8 8 15-17" stroke={resultColors.badgeMark} strokeWidth={4} strokeLinecap="round" strokeLinejoin="round" strokeDasharray={DASH} animatedProps={strokeProps} />
         </Svg>
       ) : kind === 'waiting' ? (
         <Svg width={44} height={44} viewBox="0 0 44 44" fill="none">
-          <Circle cx={22} cy={22} r={15} stroke="#FFFFFF" strokeWidth={3.5} />
-          <AnimatedPath d="M22 13v9l6 4" stroke="#FFFFFF" strokeWidth={3.5} strokeLinecap="round" strokeLinejoin="round" strokeDasharray={DASH} animatedProps={strokeProps} />
+          <Circle cx={22} cy={22} r={15} stroke={resultColors.badgeMark} strokeWidth={3.5} />
+          <AnimatedPath d="M22 13v9l6 4" stroke={resultColors.badgeMark} strokeWidth={3.5} strokeLinecap="round" strokeLinejoin="round" strokeDasharray={DASH} animatedProps={strokeProps} />
         </Svg>
       ) : kind === 'checking' ? (
         <Animated.View style={turnStyle}>
           <Svg width={44} height={44} viewBox="0 0 44 44" fill="none">
-            <Circle cx={22} cy={22} r={15} stroke="#FFFFFF" strokeOpacity={0.25} strokeWidth={3.5} />
-            <Path d="M22 7a15 15 0 0 1 15 15" stroke="#FFFFFF" strokeWidth={3.5} strokeLinecap="round" />
+            <Circle cx={22} cy={22} r={15} stroke={resultColors.badgeMark} strokeOpacity={0.25} strokeWidth={3.5} />
+            <Path d="M22 7a15 15 0 0 1 15 15" stroke={resultColors.badgeMark} strokeWidth={3.5} strokeLinecap="round" />
           </Svg>
         </Animated.View>
       ) : (

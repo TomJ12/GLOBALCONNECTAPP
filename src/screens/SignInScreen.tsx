@@ -19,7 +19,7 @@ import { useCompleteSignIn, useSelectCompany, useSignIn } from '@/hooks/queries'
 import { useSingleFlight } from '@/hooks/useSingleFlight';
 import { isValidEmail } from '@/lib/validation';
 import { useSession, type SignedOutReason } from '@/state/session';
-import { colors, radii, spacing } from '@/theme';
+import { radii, spacing, useThemedStyles, type Palette } from '@/theme';
 
 /** Wording for a failed sign-in step. Never says whether an email address has an account. */
 export function signInErrorMessage(error: unknown): string {
@@ -46,6 +46,7 @@ type Stage = { name: 'credentials' } | { name: 'code'; challengeId: string; meth
  * app keeps only which phone this is).
  */
 export function SignInScreen() {
+  const styles = useThemedStyles(makeStyles);
   const router = useRouter();
   const signedOutReason = useSession((state) => state.signedOutReason);
   const startSession = useSession((state) => state.startSession);
@@ -331,7 +332,7 @@ export function SignInScreen() {
   );
 }
 
-const styles = StyleSheet.create({
+const makeStyles = (colors: Palette) => StyleSheet.create({
   brand: { gap: spacing.md, marginTop: spacing.xxl },
   block: { gap: spacing.md },
   devCard: { gap: spacing.sm, padding: spacing.lg, borderRadius: radii.card, borderWidth: 1, borderColor: colors.navyBorder, borderStyle: 'dashed' },

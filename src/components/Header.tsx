@@ -3,7 +3,7 @@ import { ChevronLeft, X } from 'lucide-react-native';
 import type { ReactNode } from 'react';
 import { Pressable, StyleSheet, View } from 'react-native';
 
-import { colors, sizes, spacing } from '@/theme';
+import { sizes, spacing, useColors } from '@/theme';
 
 import { AppText } from './AppText';
 
@@ -18,6 +18,7 @@ export interface HeaderProps {
 }
 
 export function Header({ title, leading = 'back', onLeadingPress, trailing, tone = 'light' }: HeaderProps) {
+  const colors = useColors();
   const router = useRouter();
   const color = tone === 'navy' ? colors.textOnDark : colors.text;
   const goBack = () => {

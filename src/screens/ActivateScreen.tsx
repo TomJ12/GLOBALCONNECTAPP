@@ -18,7 +18,7 @@ import { useBeginActivation, useConfirmActivation, useSetActivationPassword } fr
 import { useSingleFlight } from '@/hooks/useSingleFlight';
 import { takeCodeFromAddressBar } from '@/lib/activationLink';
 import { showToast } from '@/state/toast';
-import { colors, radii, spacing } from '@/theme';
+import { radii, spacing, useThemedStyles, type Palette } from '@/theme';
 
 type Stage =
   | { name: 'code' }
@@ -44,6 +44,7 @@ export function passwordProblem(password: string, repeat: string, minLength: num
  * code -> save the recovery codes. There is no self-signup.
  */
 export function ActivateScreen() {
+  const styles = useThemedStyles(makeStyles);
   const router = useRouter();
   const begin = useBeginActivation();
   const setPasswordMutation = useSetActivationPassword();
@@ -314,12 +315,12 @@ export function ActivateScreen() {
   );
 }
 
-const styles = StyleSheet.create({
+const makeStyles = (colors: Palette) => StyleSheet.create({
   brand: { gap: spacing.md, marginTop: spacing.xxl },
   block: { gap: spacing.md },
   rules: { gap: spacing.xs, padding: spacing.lg, borderRadius: radii.card, borderWidth: 1, borderColor: colors.navyBorder },
   check: { flexDirection: 'row', alignItems: 'center', gap: spacing.md, minHeight: 48 },
   box: { width: 28, height: 28, borderRadius: 6, borderWidth: 2, borderColor: colors.textOnDark, alignItems: 'center', justifyContent: 'center' },
   boxChecked: { backgroundColor: colors.primary, borderColor: colors.primary },
-  qr: { alignSelf: 'center', padding: spacing.sm, backgroundColor: '#FFFFFF', borderRadius: radii.md },
+  qr: { alignSelf: 'center', padding: spacing.sm, backgroundColor: colors.qrGround, borderRadius: radii.md },
 });

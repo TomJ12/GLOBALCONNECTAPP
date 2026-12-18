@@ -1,6 +1,6 @@
 import { Text, type TextProps, type TextStyle } from 'react-native';
 
-import { colors, fonts, fontSizes } from '@/theme';
+import { fonts, fontSizes, useColors, type Palette } from '@/theme';
 
 export type TextVariant =
   | 'caption'
@@ -37,17 +37,18 @@ const MAX_SCALE: Record<TextVariant, number> = {
 
 export type TextTone = 'default' | 'muted' | 'onDark' | 'onDarkMuted' | 'primary' | 'positive' | 'danger' | 'warning' | 'tint';
 
-const TONES: Record<TextTone, string> = {
+const tonesOf = (colors: Palette): Record<TextTone, string> => ({
   default: colors.text,
   muted: colors.textMuted,
   onDark: colors.textOnDark,
   onDarkMuted: colors.textOnDarkMuted,
-  primary: colors.primary,
+  // ("primary" as a text tone is the link colour: the brand blue on light, a lighter blue on dark.)
+  primary: colors.link,
   positive: colors.positive,
   danger: colors.danger,
   warning: colors.warningAccent,
   tint: colors.tintText,
-};
+});
 
 export interface AppTextProps extends TextProps {
   variant?: TextVariant;
@@ -57,11 +58,12 @@ export interface AppTextProps extends TextProps {
 
 /** The only text component. Applies Inter, the type scale and a cap on font scaling. */
 export function AppText({ variant = 'body', tone = 'default', align, style, ...rest }: AppTextProps) {
+  const colors = useColors();
   return (
     <Text
       maxFontSizeMultiplier={MAX_SCALE[variant]}
       {...rest}
-      style={[VARIANTS[variant], { color: TONES[tone] }, align ? { textAlign: align } : null, style]}
+      style={[VARIANTS[variant], { color: tonesOf(colors)[tone] }, align ? { textAlign: align } : null, style]}
     />
   );
 }

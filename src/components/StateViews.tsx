@@ -4,7 +4,7 @@ import { StyleSheet, View } from 'react-native';
 
 import { userMessageFor } from '@/api/errors';
 import { useIsOnline } from '@/lib/online';
-import { colors, radii, spacing } from '@/theme';
+import { radii, spacing, useColors, useThemedStyles, type Palette } from '@/theme';
 
 import { AppText } from './AppText';
 import { Button } from './Button';
@@ -18,6 +18,7 @@ interface StateCardProps {
 }
 
 function StateCard({ icon, title, body, action }: StateCardProps) {
+  const styles = useThemedStyles(makeStyles);
   return (
     <Card style={styles.state}>
       {icon}
@@ -36,6 +37,7 @@ function StateCard({ icon, title, body, action }: StateCardProps) {
 
 /** Something failed. Always offers a retry. */
 export function ErrorState({ error, onRetry, retrying = false, title = 'Something went wrong' }: { error: unknown; onRetry: () => void; retrying?: boolean; title?: string }) {
+  const colors = useColors();
   return (
     <View accessibilityRole="alert">
       <StateCard
@@ -49,11 +51,13 @@ export function ErrorState({ error, onRetry, retrying = false, title = 'Somethin
 }
 
 export function EmptyState({ title, body, action }: { title: string; body?: string; action?: { label: string; onPress: () => void } }) {
+  const colors = useColors();
   return <StateCard icon={<Inbox color={colors.textMuted} size={28} />} title={title} body={body} action={action} />;
 }
 
 /** Nothing cached and no connection. */
 export function OfflineState() {
+  const colors = useColors();
   return (
     <StateCard
       icon={<WifiOff color={colors.warningAccent} size={28} />}
@@ -65,6 +69,8 @@ export function OfflineState() {
 
 /** Slim banner shown on every screen while offline. */
 export function OfflineBanner() {
+  const colors = useColors();
+  const styles = useThemedStyles(makeStyles);
   const online = useIsOnline();
   if (online) return null;
   return (
@@ -79,6 +85,8 @@ export function OfflineBanner() {
 
 /** Inline message under a form or above a button. */
 export function InlineMessage({ tone, children }: { tone: 'danger' | 'warning' | 'info'; children: string }) {
+  const colors = useColors();
+  const styles = useThemedStyles(makeStyles);
   const palette =
     tone === 'danger'
       ? { bg: colors.dangerBg, fg: 'danger' as const, icon: colors.danger }
@@ -99,7 +107,7 @@ export function InlineMessage({ tone, children }: { tone: 'danger' | 'warning' |
   );
 }
 
-const styles = StyleSheet.create({
+const makeStyles = (colors: Palette) => StyleSheet.create({
   state: { alignItems: 'center', gap: spacing.md, paddingVertical: spacing.xxl },
   banner: {
     flexDirection: 'row',

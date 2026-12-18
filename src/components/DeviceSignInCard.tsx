@@ -10,7 +10,7 @@ import { confirmAction } from '@/lib/confirmAction';
 import { formatDateTime } from '@/lib/dates';
 import { useSession } from '@/state/session';
 import { showToast } from '@/state/toast';
-import { colors, spacing } from '@/theme';
+import { spacing, useColors } from '@/theme';
 
 import { AppText } from './AppText';
 import { Button } from './Button';
@@ -26,6 +26,7 @@ import { TextField } from './TextField';
  * a fresh check as well. The password and the code keep working whatever is chosen here.
  */
 export function DeviceSignInCard() {
+  const colors = useColors();
   const session = useSession((state) => state.session);
   const accepts = session?.capabilities.deviceKeys === true;
   const userId = session?.user.id ?? null;

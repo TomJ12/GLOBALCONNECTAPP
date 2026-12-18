@@ -1,7 +1,7 @@
 import { useId, useState } from 'react';
 import { StyleSheet, TextInput, View, type TextInputProps } from 'react-native';
 
-import { colors, fonts, fontSizes, radii, sizes, spacing } from '@/theme';
+import { fonts, fontSizes, radii, sizes, spacing, useColors, useThemedStyles, type Palette } from '@/theme';
 
 import { AppText } from './AppText';
 
@@ -14,6 +14,8 @@ export interface TextFieldProps extends Omit<TextInputProps, 'style' | 'accessib
 
 /** A labelled text input. The label is always visible and is the accessible name. */
 export function TextField({ label, error, hint, tone = 'light', editable = true, ...rest }: TextFieldProps) {
+  const colors = useColors();
+  const styles = useThemedStyles(makeStyles);
   const [focused, setFocused] = useState(false);
   const id = useId();
   const onDark = tone === 'navy';
@@ -59,14 +61,14 @@ export function TextField({ label, error, hint, tone = 'light', editable = true,
   );
 }
 
-const styles = StyleSheet.create({
+const makeStyles = (colors: Palette) => StyleSheet.create({
   field: { gap: spacing.xs },
   input: {
     minHeight: sizes.buttonHeight,
     borderRadius: radii.md,
     borderWidth: 1.5,
-    borderColor: colors.hairline,
-    backgroundColor: colors.card,
+    borderColor: colors.fieldBorder,
+    backgroundColor: colors.field,
     paddingHorizontal: spacing.lg,
     paddingVertical: spacing.md,
     fontFamily: fonts.regular,
@@ -74,7 +76,7 @@ const styles = StyleSheet.create({
     color: colors.text,
   },
   inputDark: { backgroundColor: colors.navyRaised, borderColor: colors.navyBorder, color: colors.textOnDark },
-  focused: { borderColor: colors.primary },
+  focused: { borderColor: colors.link },
   invalid: { borderColor: colors.danger, borderWidth: 2 },
   readOnly: { opacity: 0.7 },
 });

@@ -7,7 +7,7 @@ import { AppText } from '@/components/AppText';
 import { IconCircle, ListRow, Pill, type PillTone } from '@/components/Bits';
 import { formatRelativeDay } from '@/lib/dates';
 import { formatMoney } from '@/lib/money';
-import { colors } from '@/theme';
+import { useColors } from '@/theme';
 
 /** "USD account ending 4471". Only the last four characters are ever shown. */
 export function describeBeneficiaryAccount(beneficiary: Beneficiary): string {
@@ -65,6 +65,7 @@ export function paymentStatusLabel(payment: Pick<Payment, 'status' | 'held'>): s
 }
 
 export function TransactionRow({ transaction }: { transaction: Transaction }) {
+  const colors = useColors();
   const isCredit = transaction.direction === 'credit';
   const amount = formatMoney(isCredit ? transaction.amount : `-${transaction.amount}`, transaction.currency, { showPlus: true });
   const when = formatRelativeDay(transaction.createdAt);
@@ -98,6 +99,7 @@ export function rejectionLine(payment: Pick<Payment, 'held'>): string | null {
 }
 
 export function PaymentRow({ payment, onPress }: { payment: Payment; onPress?: () => void }) {
+  const colors = useColors();
   const amount = formatMoney(payment.amount, payment.currency);
   const payee = payment.beneficiaryName ?? 'Unknown payee';
   const when = formatRelativeDay(payment.createdAt);

@@ -1,5 +1,5 @@
 import { QueryClientProvider, type QueryClient } from '@tanstack/react-query';
-import { render } from '@testing-library/react-native';
+import { act, render } from '@testing-library/react-native';
 import type { ReactElement } from 'react';
 
 import { setProviderBackendForTests } from '@/api';
@@ -33,6 +33,15 @@ const REAL_TIMING = { ...outcomeCheckTiming };
 export function setOutcomeTiming(windowMs: number, intervalMs: number): void {
   outcomeCheckTiming.windowMs = windowMs;
   outcomeCheckTiming.intervalMs = intervalMs;
+}
+
+/** The phone's own light or dark setting changes (as its owner would change it in the phone's settings). */
+export async function setPhoneScheme(scheme: 'light' | 'dark'): Promise<void> {
+  const phone = globalThis as { __phoneScheme?: 'light' | 'dark'; __phoneSchemeListeners?: Set<(preferences: { colorScheme: 'light' | 'dark' }) => void> };
+  await act(async () => {
+    phone.__phoneScheme = scheme;
+    phone.__phoneSchemeListeners?.forEach((listener) => listener({ colorScheme: scheme }));
+  });
 }
 
 export const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));

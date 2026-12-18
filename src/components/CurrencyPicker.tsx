@@ -3,7 +3,7 @@ import { useState } from 'react';
 import { Modal, Pressable, ScrollView, StyleSheet, View } from 'react-native';
 
 import { currencyName } from '@/lib/money';
-import { colors, radii, sizes, spacing } from '@/theme';
+import { radii, sizes, spacing, useColors, useThemedStyles, type Palette } from '@/theme';
 
 import { AppText } from './AppText';
 import { Divider } from './Card';
@@ -28,6 +28,8 @@ export interface OptionPickerProps {
 
 /** A button that opens a short list to choose from. */
 export function OptionPicker({ label, value, options, onChange, buttonText, wide = false, disabled = false }: OptionPickerProps) {
+  const colors = useColors();
+  const styles = useThemedStyles(makeStyles);
   const [open, setOpen] = useState(false);
   const selected = options.find((option) => option.value === value);
   return (
@@ -75,7 +77,7 @@ export function OptionPicker({ label, value, options, onChange, buttonText, wide
                           </AppText>
                         ) : null}
                       </View>
-                      {isSelected ? <Check color={colors.primary} size={20} strokeWidth={3} /> : null}
+                      {isSelected ? <Check color={colors.link} size={20} strokeWidth={3} /> : null}
                     </Pressable>
                   </View>
                 );
@@ -112,7 +114,7 @@ export function CurrencyPicker({
   );
 }
 
-const styles = StyleSheet.create({
+const makeStyles = (colors: Palette) => StyleSheet.create({
   button: {
     minHeight: sizes.touchTarget,
     flexDirection: 'row',

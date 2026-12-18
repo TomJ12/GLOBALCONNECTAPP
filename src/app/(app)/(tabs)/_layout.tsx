@@ -3,20 +3,21 @@ import { ArrowLeftRight, House, Send, TrendingUp } from 'lucide-react-native';
 
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
-import { colors, fonts } from '@/theme';
+import { fonts, useColors } from '@/theme';
 
 export default function TabsLayout() {
+  const colors = useColors();
   const insets = useSafeAreaInsets();
   return (
     <Tabs
       screenOptions={{
         headerShown: false,
-        tabBarActiveTintColor: colors.primaryPressed,
+        tabBarActiveTintColor: colors.active,
         tabBarInactiveTintColor: colors.textMuted,
         tabBarLabelStyle: { fontFamily: fonts.medium, fontSize: 12, lineHeight: 16 },
         // Tall enough for a 44pt target and an unclipped label on every platform.
         tabBarStyle: {
-          backgroundColor: colors.card,
+          backgroundColor: colors.tabBar,
           borderTopColor: colors.hairline,
           height: 76 + insets.bottom,
           paddingTop: 8,

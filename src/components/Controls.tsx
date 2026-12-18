@@ -1,7 +1,7 @@
 import { Check } from 'lucide-react-native';
 import { Pressable, ScrollView, StyleSheet, View } from 'react-native';
 
-import { colors, radii, sizes, spacing } from '@/theme';
+import { radii, sizes, spacing, useColors, useThemedStyles, type Palette } from '@/theme';
 
 import { AppText } from './AppText';
 
@@ -25,6 +25,8 @@ interface ChoiceProps<T extends string | number> {
  * bold and carries a tick, so selection never relies on colour alone.
  */
 export function ChipGroup<T extends string | number>({ options, value, onChange, accessibilityLabel, disabled }: ChoiceProps<T>) {
+  const colors = useColors();
+  const styles = useThemedStyles(makeStyles);
   return (
     <ScrollView
       horizontal
@@ -59,6 +61,8 @@ export function ChipGroup<T extends string | number>({ options, value, onChange,
 
 /** Two or three equal segments, for example Spot / Forward. */
 export function SegmentedControl<T extends string | number>({ options, value, onChange, accessibilityLabel, disabled }: ChoiceProps<T>) {
+  const colors = useColors();
+  const styles = useThemedStyles(makeStyles);
   return (
     <View style={styles.segments} accessibilityRole="radiogroup" accessibilityLabel={accessibilityLabel}>
       {options.map((option) => {
@@ -84,7 +88,7 @@ export function SegmentedControl<T extends string | number>({ options, value, on
   );
 }
 
-const styles = StyleSheet.create({
+const makeStyles = (colors: Palette) => StyleSheet.create({
   chips: { gap: spacing.sm, paddingVertical: 2 },
   chip: {
     minHeight: sizes.touchTarget,

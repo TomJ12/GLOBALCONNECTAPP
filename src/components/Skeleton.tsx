@@ -4,12 +4,13 @@ import Animated, { Easing, cancelAnimation, useAnimatedStyle, useSharedValue, wi
 
 import { useReduceMotion } from '@/lib/motion';
 
-import { colors, radii, spacing } from '@/theme';
+import { radii, spacing, useThemedStyles, type Palette } from '@/theme';
 
 import { Card } from './Card';
 
 /** A grey block standing in for content that is loading. It breathes gently, and is still with reduce-motion. */
 export function SkeletonBlock({ width = '100%', height = 16, style }: { width?: DimensionValue; height?: number; style?: StyleProp<ViewStyle> }) {
+  const styles = useThemedStyles(makeStyles);
   const still = useReduceMotion();
   const pulse = useSharedValue(1);
   useEffect(() => {
@@ -26,6 +27,7 @@ export function SkeletonBlock({ width = '100%', height = 16, style }: { width?: 
 
 /** Placeholder rows shown while a list loads. Announced once as "Loading". */
 export function SkeletonList({ rows = 3, label = 'Loading' }: { rows?: number; label?: string }) {
+  const styles = useThemedStyles(makeStyles);
   return (
     <View accessible accessibilityRole="progressbar" accessibilityLabel={label} accessibilityState={{ busy: true }}>
       <Card style={styles.list}>
@@ -46,6 +48,7 @@ export function SkeletonList({ rows = 3, label = 'Loading' }: { rows?: number; l
 
 /** Placeholder for a headline card (balance, total). */
 export function SkeletonCard({ label = 'Loading', height = 96 }: { label?: string; height?: number }) {
+  const styles = useThemedStyles(makeStyles);
   return (
     <View accessible accessibilityRole="progressbar" accessibilityLabel={label} accessibilityState={{ busy: true }}>
       <Card style={[styles.card, { minHeight: height }]}>
@@ -57,7 +60,7 @@ export function SkeletonCard({ label = 'Loading', height = 96 }: { label?: strin
   );
 }
 
-const styles = StyleSheet.create({
+const makeStyles = (colors: Palette) => StyleSheet.create({
   block: { backgroundColor: colors.skeleton, borderRadius: radii.sm },
   list: { gap: spacing.lg },
   row: { flexDirection: 'row', alignItems: 'center', gap: spacing.md },

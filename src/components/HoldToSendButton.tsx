@@ -4,7 +4,7 @@ import Animated, { Easing, cancelAnimation, useAnimatedStyle, useSharedValue, wi
 
 import { tapLight } from '@/lib/haptics';
 import { motion, useReduceMotion, useScreenReader } from '@/lib/motion';
-import { colors, fonts, spacing } from '@/theme';
+import { fonts, spacing, useColors, useThemedStyles, type Palette } from '@/theme';
 
 import { AppText } from './AppText';
 import { Button } from './Button';
@@ -34,6 +34,8 @@ export interface HoldToSendButtonProps {
  * while `loading` or `disabled`.
  */
 export function HoldToSendButton({ onSend, label = 'Send payment', disabled = false, loading = false, testID }: HoldToSendButtonProps) {
+  const colors = useColors();
+  const styles = useThemedStyles(makeStyles);
   const screenReader = useScreenReader();
   const reduceMotion = useReduceMotion();
   const blocked = disabled || loading;
@@ -156,9 +158,9 @@ export function HoldToSendButton({ onSend, label = 'Send payment', disabled = fa
   );
 }
 
-const styles = StyleSheet.create({
+const makeStyles = (colors: Palette) => StyleSheet.create({
   wrap: { gap: spacing.md },
-  button: { minHeight: 56, borderRadius: 16, backgroundColor: colors.navy, alignItems: 'center', justifyContent: 'center', overflow: 'hidden', paddingHorizontal: spacing.xl },
+  button: { minHeight: 56, borderRadius: 16, backgroundColor: colors.strong, alignItems: 'center', justifyContent: 'center', overflow: 'hidden', paddingHorizontal: spacing.xl },
   disabled: { backgroundColor: colors.disabledBg },
   fill: { position: 'absolute', left: 0, top: 0, bottom: 0, backgroundColor: colors.primary },
   label: { fontFamily: fonts.semibold, fontSize: 16, lineHeight: 22, color: colors.textOnDark, textAlign: 'center' },

@@ -1,7 +1,7 @@
 import { StyleSheet, TextInput, View } from 'react-native';
 
 import { currencyDecimals, currencyPrefix } from '@/lib/money';
-import { colors, fonts, fontSizes, spacing } from '@/theme';
+import { fonts, fontSizes, spacing, useColors, useThemedStyles, type Palette } from '@/theme';
 
 import { AppText } from './AppText';
 import { CurrencyPicker } from './CurrencyPicker';
@@ -40,6 +40,8 @@ export function AmountField({
   placeholder,
   testID,
 }: AmountFieldProps) {
+  const colors = useColors();
+  const styles = useThemedStyles(makeStyles);
   const zero = currencyDecimals(currency) === 0 ? '0' : `0.${'0'.repeat(currencyDecimals(currency))}`;
   return (
     <View style={styles.field}>
@@ -87,7 +89,7 @@ export function AmountField({
   );
 }
 
-const styles = StyleSheet.create({
+const makeStyles = (colors: Palette) => StyleSheet.create({
   field: { gap: spacing.xs },
   row: { flexDirection: 'row', alignItems: 'center', gap: spacing.sm },
   input: {

@@ -28,7 +28,7 @@ import { useIsOnline } from '@/lib/online';
 import { paymentVisual, routeProgress, type PaymentVisual } from '@/lib/paymentVisual';
 import { accountCountryCode, routeCountries, type PaymentRouteCountries } from '@/lib/route';
 import { formatSortCode } from '@/lib/validation';
-import { colors, spacing } from '@/theme';
+import { spacing, useColors } from '@/theme';
 
 import { describeBeneficiaryAccount, listNames, maskAccountIdentifier } from './shared';
 
@@ -118,6 +118,7 @@ function routeLabel(route: PendingApproval['payment']['route']): string {
 }
 
 function StepRow({ step }: { step: ApprovalStep }) {
+  const colors = useColors();
   const done = step.status === 'done';
   const status = done ? 'Done' : step.status === 'waiting_for_you' ? 'Your turn' : 'Waiting';
   const when = step.at ? `, ${formatRelativeDay(step.at).toLowerCase()}` : '';
@@ -135,6 +136,7 @@ function StepRow({ step }: { step: ApprovalStep }) {
 }
 
 function Review({ approval, onOutcome }: { approval: PendingApproval; onOutcome: (outcome: ReviewOutcome) => void }) {
+  const colors = useColors();
   const { payment, beneficiary } = approval;
   const balances = useBalances();
   const approvals = usePendingApprovals();

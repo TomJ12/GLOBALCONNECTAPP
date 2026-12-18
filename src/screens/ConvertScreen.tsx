@@ -28,7 +28,7 @@ import { newIdempotencyKey } from '@/lib/ids';
 import { amountInputMessage, compareAmounts, formatMoney, formatRate, readAmountInput } from '@/lib/money';
 import { useIsOnline } from '@/lib/online';
 import { conversionMatchesQuote, formatCountdown, isQuoteExpired } from '@/lib/quote';
-import { colors, radii, sizes, spacing } from '@/theme';
+import { radii, sizes, spacing, useColors, useThemedStyles, type Palette } from '@/theme';
 import { useCapabilities } from '@/state/session';
 
 /** A booking request must reach the provider before the hold ends, so stop a little early. */
@@ -41,6 +41,8 @@ function isSupported(value: unknown): value is string {
 }
 
 export function ConvertScreen() {
+  const colors = useColors();
+  const styles = useThemedStyles(makeStyles);
   const router = useRouter();
   const params = useLocalSearchParams<{ sell?: string; buy?: string }>();
   const balances = useBalances();
@@ -443,7 +445,7 @@ export function ConvertScreen() {
   );
 }
 
-const styles = StyleSheet.create({
+const makeStyles = (colors: Palette) => StyleSheet.create({
   outcome: { alignItems: 'center', gap: spacing.md, paddingVertical: spacing.xxl },
   status: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: spacing.sm, minHeight: 24 },
   swapRow: { flexDirection: 'row', alignItems: 'center', gap: spacing.md },

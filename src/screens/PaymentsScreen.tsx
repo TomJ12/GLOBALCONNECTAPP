@@ -15,7 +15,7 @@ import { EmptyState, InlineMessage } from '@/components/StateViews';
 import { uniqueById, usePayments, usePendingApprovals } from '@/hooks/queries';
 import { useIsOnline } from '@/lib/online';
 import { useCapabilities } from '@/state/session';
-import { colors, spacing } from '@/theme';
+import { spacing, useColors } from '@/theme';
 
 import { needsYourApproval, PaymentRow } from './shared';
 
@@ -34,6 +34,7 @@ function ApprovalList({ approvals }: { approvals: PendingApproval[] }) {
 }
 
 export function PaymentsScreen() {
+  const colors = useColors();
   const router = useRouter();
   const capabilities = useCapabilities();
   const approvals = usePendingApprovals();

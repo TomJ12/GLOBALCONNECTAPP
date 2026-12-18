@@ -1,7 +1,7 @@
 import type { ReactNode } from 'react';
 import { ActivityIndicator, Pressable, StyleSheet, View, type StyleProp, type ViewStyle } from 'react-native';
 
-import { colors, fonts, fontSizes, radii, sizes, spacing } from '@/theme';
+import { fonts, fontSizes, radii, sizes, spacing, useColors, useThemedStyles, type Palette } from '@/theme';
 
 import { AppText } from './AppText';
 
@@ -21,21 +21,21 @@ export interface ButtonProps {
   style?: StyleProp<ViewStyle>;
 }
 
-const BACKGROUND: Record<ButtonVariant, { rest: string; pressed: string }> = {
+const backgroundOf = (colors: Palette): Record<ButtonVariant, { rest: string; pressed: string }> => ({
   primary: { rest: colors.primary, pressed: colors.primaryPressed },
-  secondary: { rest: colors.tint, pressed: '#BFDBFE' },
+  secondary: { rest: colors.tint, pressed: colors.tintPressed },
   danger: { rest: colors.card, pressed: colors.dangerBg },
   ghost: { rest: 'transparent', pressed: colors.hairline },
   onDark: { rest: colors.navyRaised, pressed: colors.navyBorder },
-};
+});
 
-const FOREGROUND: Record<ButtonVariant, string> = {
-  primary: colors.textOnDark,
+const foregroundOf = (colors: Palette): Record<ButtonVariant, string> => ({
+  primary: colors.onPrimary,
   secondary: colors.tintText,
   danger: colors.danger,
-  ghost: colors.primaryPressed,
+  ghost: colors.active,
   onDark: colors.textOnDark,
-};
+});
 
 /** Full-width pill button, 54 high. One primary button per screen. */
 export function Button({
@@ -50,8 +50,10 @@ export function Button({
   testID,
   style,
 }: ButtonProps) {
+  const colors = useColors();
+  const styles = useThemedStyles(makeStyles);
   const blocked = disabled || loading;
-  const foreground = disabled ? colors.disabledText : FOREGROUND[variant];
+  const foreground = disabled ? colors.disabledText : foregroundOf(colors)[variant];
   return (
     <Pressable
       accessibilityRole="button"
@@ -65,7 +67,7 @@ export function Button({
         styles.base,
         // A button gives a little under the finger.
         pressed && !blocked ? styles.pressed : null,
-        { backgroundColor: disabled ? colors.disabledBg : pressed ? BACKGROUND[variant].pressed : BACKGROUND[variant].rest },
+        { backgroundColor: disabled ? colors.disabledBg : pressed ? backgroundOf(colors)[variant].pressed : backgroundOf(colors)[variant].rest },
         variant === 'danger' && !disabled ? styles.dangerBorder : null,
         variant === 'onDark' && !disabled ? styles.onDarkBorder : null,
         style,
@@ -85,7 +87,7 @@ export function Button({
   );
 }
 
-const styles = StyleSheet.create({
+const makeStyles = (colors: Palette) => StyleSheet.create({
   base: {
     minHeight: sizes.buttonHeight,
     borderRadius: radii.pill,

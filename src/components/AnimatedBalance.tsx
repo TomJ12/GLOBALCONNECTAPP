@@ -6,7 +6,7 @@ import type { CurrencyCode, DecimalString } from '@/api/types';
 import { changeLabel, countUpText } from '@/lib/countUp';
 import { formatMoney } from '@/lib/money';
 import { motion, useReduceMotion } from '@/lib/motion';
-import { colors, fonts, spacing } from '@/theme';
+import { fonts, spacing, useColors, useThemedStyles, type Palette } from '@/theme';
 
 import { AppText, type AppTextProps } from './AppText';
 
@@ -33,6 +33,8 @@ export interface AnimatedBalanceProps {
  * never a number in mid-roll. With reduce-motion the new value is shown at once (the chip still says the change).
  */
 export function AnimatedBalance({ amount, currency, withSymbol = true, variant = 'title', showChange = true, style, testID }: AnimatedBalanceProps) {
+  const colors = useColors();
+  const styles = useThemedStyles(makeStyles);
   const still = useReduceMotion();
   const final = formatMoney(amount, currency, { withSymbol });
   const [shown, setShown] = useState(final);
@@ -100,7 +102,7 @@ export function AnimatedBalance({ amount, currency, withSymbol = true, variant =
   );
 }
 
-const styles = StyleSheet.create({
+const makeStyles = (colors: Palette) => StyleSheet.create({
   row: { flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-end', gap: spacing.sm, flexShrink: 1 },
   figure: { fontVariant: ['tabular-nums'] },
   chip: { paddingVertical: 4, paddingHorizontal: spacing.sm, borderRadius: 12 },

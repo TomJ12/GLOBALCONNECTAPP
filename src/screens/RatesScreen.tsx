@@ -30,10 +30,11 @@ import {
 import { formatDate } from '@/lib/dates';
 import { formatIndicativeRate, formatMoney, formatRate } from '@/lib/money';
 import { requestConfirmation } from '@/state/confirm';
-import { colors, sizes, spacing } from '@/theme';
+import { sizes, spacing, useColors, useThemedStyles, type Palette } from '@/theme';
 import { useCapabilities } from '@/state/session';
 
 function RateRow({ base, quote }: { base: string; quote: string }) {
+  const styles = useThemedStyles(makeStyles);
   const router = useRouter();
   const rate = useRate(base, quote);
   const history = useRateHistory(base, quote);
@@ -114,6 +115,8 @@ function RateRow({ base, quote }: { base: string; quote: string }) {
 }
 
 function AlertRow({ alert }: { alert: RateAlert }) {
+  const colors = useColors();
+  const styles = useThemedStyles(makeStyles);
   const setEnabled = useSetAlertEnabled();
   const remove = useRemoveAlert();
   const [error, setError] = useState<string | null>(null);
@@ -181,6 +184,7 @@ function drawnFraction(forward: ForwardContract): number {
 }
 
 function ForwardCard({ forward }: { forward: ForwardContract }) {
+  const styles = useThemedStyles(makeStyles);
   const drawn = formatMoney(forward.drawnAmount, forward.buyCurrency);
   const remaining = formatMoney(forward.remainingAmount, forward.buyCurrency);
   const total = formatMoney(forward.buyAmount, forward.buyCurrency);
@@ -282,7 +286,7 @@ export function RatesScreen() {
   );
 }
 
-const styles = StyleSheet.create({
+const makeStyles = (colors: Palette) => StyleSheet.create({
   rateTrailing: { flexDirection: 'row', alignItems: 'center', gap: spacing.md },
   rateRow: { paddingHorizontal: spacing.lg, paddingVertical: spacing.md, gap: spacing.sm },
   rateHead: { flexDirection: 'row', alignItems: 'center', gap: spacing.md },

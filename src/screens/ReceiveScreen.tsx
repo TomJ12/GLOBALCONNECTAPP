@@ -22,7 +22,7 @@ import { useSingleFlight } from '@/hooks/useSingleFlight';
 import { currencyName, currencyPrefix, formatMoney } from '@/lib/money';
 import { formatIban, formatSortCode } from '@/lib/validation';
 import { showToast } from '@/state/toast';
-import { colors, spacing } from '@/theme';
+import { spacing, useColors } from '@/theme';
 
 /** Plain-text version of the details, for the share sheet. */
 export function accountDetailsText(details: AccountDetails): string {
@@ -35,6 +35,7 @@ export function accountDetailsText(details: AccountDetails): string {
 }
 
 function DetailsCard({ details }: { details: AccountDetails }) {
+  const colors = useColors();
   const rows: { label: string; value: string; copy: string }[] = [
     { label: 'Account name', value: details.accountHolderName, copy: details.accountHolderName },
   ];

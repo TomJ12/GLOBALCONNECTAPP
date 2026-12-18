@@ -25,11 +25,12 @@ import { formatTimeOfDay } from '@/lib/dates';
 import { currencyName, currencyPrefix, formatMoney, totalInBaseCurrency } from '@/lib/money';
 import { NotificationBell } from '@/screens/NotificationsScreen';
 import { useCapabilities } from '@/state/session';
-import { colors, radii, sizes, spacing } from '@/theme';
+import { radii, sizes, spacing, useColors, useThemedStyles, type Palette } from '@/theme';
 
 import { needsYourApproval, TransactionRow } from './shared';
 
 function QuickAction({ label, icon, onPress }: { label: string; icon: ReactNode; onPress: () => void }) {
+  const styles = useThemedStyles(makeStyles);
   return (
     <Pressable
       accessibilityRole="button"
@@ -46,6 +47,7 @@ function QuickAction({ label, icon, onPress }: { label: string; icon: ReactNode;
 }
 
 function TotalBalance({ balances }: { balances: Balance[] }) {
+  const styles = useThemedStyles(makeStyles);
   const currencies = balances.map((balance) => balance.currency);
   const rates = useRatesFromBase(BASE_CURRENCY, currencies);
   const needsRates = currencies.some((currency) => currency !== BASE_CURRENCY);
@@ -87,6 +89,8 @@ function TotalBalance({ balances }: { balances: Balance[] }) {
 }
 
 function ApprovalBanner({ approvals, onPress }: { approvals: PendingApproval[]; onPress: () => void }) {
+  const colors = useColors();
+  const styles = useThemedStyles(makeStyles);
   const first = approvals[0];
   if (!first) return null;
   const count = approvals.length;
@@ -117,6 +121,8 @@ function ApprovalBanner({ approvals, onPress }: { approvals: PendingApproval[]; 
 }
 
 export function HomeScreen() {
+  const colors = useColors();
+  const styles = useThemedStyles(makeStyles);
   const router = useRouter();
   const company = useCompanyProfile();
   const balances = useBalances();
@@ -259,7 +265,7 @@ export function HomeScreen() {
   );
 }
 
-const styles = StyleSheet.create({
+const makeStyles = (colors: Palette) => StyleSheet.create({
   header: { flexDirection: 'row', alignItems: 'center', gap: spacing.md },
   avatarButton: { minWidth: sizes.touchTarget, minHeight: sizes.touchTarget, justifyContent: 'center' },
   grow: { flex: 1, minWidth: 0 },

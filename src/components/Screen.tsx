@@ -2,7 +2,7 @@ import type { ReactNode } from 'react';
 import { KeyboardAvoidingView, Platform, RefreshControl, ScrollView, StyleSheet, View } from 'react-native';
 import { SafeAreaView, type Edge } from 'react-native-safe-area-context';
 
-import { colors, sizes, spacing } from '@/theme';
+import { sizes, spacing, useColors } from '@/theme';
 
 import { OfflineBanner } from './StateViews';
 
@@ -33,6 +33,7 @@ export function Screen({
   showOfflineBanner = true,
   testID,
 }: ScreenProps) {
+  const colors = useColors();
   const backgroundColor = tone === 'navy' ? colors.navy : colors.background;
   return (
     <SafeAreaView style={[styles.root, { backgroundColor }]} edges={edges} testID={testID}>
@@ -45,7 +46,7 @@ export function Screen({
             contentContainerStyle={styles.content}
             keyboardShouldPersistTaps="handled"
             refreshControl={
-              onRefresh ? <RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor={colors.primary} /> : undefined
+              onRefresh ? <RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor={colors.link} /> : undefined
             }
           >
             {children}

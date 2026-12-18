@@ -32,7 +32,7 @@ import { useIsOnline } from '@/lib/online';
 import { paymentMatchesRequest, type PaymentFacts } from '@/lib/paymentMatch';
 import { paymentVisual, routeProgress, type PaymentVisual } from '@/lib/paymentVisual';
 import { accountCountryCode, countryName, routeCountries } from '@/lib/route';
-import { colors, spacing } from '@/theme';
+import { spacing, useColors } from '@/theme';
 
 import { describeBeneficiaryAccount, listNames } from './shared';
 
@@ -93,6 +93,7 @@ export function routeLabel(visual: PaymentVisual, approvals: { done: number; req
 }
 
 export function NewPaymentScreen() {
+  const colors = useColors();
   const router = useRouter();
   /** Opened from an exchange ("Pay someone in EUR"): payees in that currency are listed first. */
   const params = useLocalSearchParams<{ currency?: string }>();

@@ -1,7 +1,7 @@
 import Svg, { Polyline } from 'react-native-svg';
 
 import type { RatePoint } from '@/api/types';
-import { colors } from '@/theme';
+import { useColors } from '@/theme';
 
 /**
  * Turn rate points into SVG polyline coordinates.
@@ -27,11 +27,12 @@ export function sparklinePoints(points: readonly RatePoint[], width: number, hei
 
 /** Decorative trend line. The rate itself is always shown as text beside it. */
 export function Sparkline({ points, width = 72, height = 28 }: { points: readonly RatePoint[]; width?: number; height?: number }) {
+  const colors = useColors();
   const path = sparklinePoints(points, width, height);
   if (path === '') return null;
   return (
     <Svg width={width} height={height} accessibilityElementsHidden importantForAccessibility="no-hide-descendants" aria-hidden>
-      <Polyline points={path} fill="none" stroke={colors.primary} strokeWidth={2} strokeLinejoin="round" strokeLinecap="round" />
+      <Polyline points={path} fill="none" stroke={colors.link} strokeWidth={2} strokeLinejoin="round" strokeLinecap="round" />
     </Svg>
   );
 }

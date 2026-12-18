@@ -4,7 +4,7 @@ import { StyleSheet, View } from 'react-native';
 
 import { isDecimalString } from '@/lib/money';
 import { motion, useReduceMotion } from '@/lib/motion';
-import { colors } from '@/theme';
+import { useColors } from '@/theme';
 
 import { AppText, type AppTextProps } from './AppText';
 
@@ -22,6 +22,7 @@ export interface RateFigureProps {
  * The arrow is decoration: whoever labels the row for a screen reader says the rate.
  */
 export function RateFigure({ value, variant = 'title', testID }: RateFigureProps) {
+  const colors = useColors();
   const still = useReduceMotion();
   const previous = useRef(value);
   const [moved, setMoved] = useState<'up' | 'down' | null>(null);

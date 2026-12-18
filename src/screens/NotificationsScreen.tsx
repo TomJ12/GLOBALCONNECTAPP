@@ -16,7 +16,7 @@ import { EmptyState, InlineMessage } from '@/components/StateViews';
 import { disclosures } from '@/config/disclosures';
 import { useMarkNotificationsRead, useNotificationEmailChoices, useNotifications, useSetNotificationEmailChoices } from '@/hooks/queries';
 import { formatDateTime } from '@/lib/dates';
-import { colors, sizes, spacing } from '@/theme';
+import { sizes, spacing, useColors, useThemedStyles, type Palette } from '@/theme';
 
 /**
  * The bell in the header: opens the notification list and shows how many are
@@ -24,6 +24,8 @@ import { colors, sizes, spacing } from '@/theme';
  * in-app demo).
  */
 export function NotificationBell() {
+  const colors = useColors();
+  const styles = useThemedStyles(makeStyles);
   const router = useRouter();
   const notifications = useNotifications();
   if (getAuthClient().notifications === null) return null;
@@ -57,6 +59,7 @@ const CHOICES: { key: keyof NotificationEmailChoices; label: string }[] = [
 ];
 
 function NotificationRow({ item, onRead }: { item: AppNotification; onRead: () => void }) {
+  const styles = useThemedStyles(makeStyles);
   // The title and the body are plain text from the server. A body may quote what a colleague typed (a reason, a
   // payee's name): the server has already broken anything in it that could be a link, and here it is shown as
   // text with link detection off, never interpreted.
@@ -85,6 +88,8 @@ function NotificationRow({ item, onRead }: { item: AppNotification; onRead: () =
 }
 
 export function NotificationsScreen() {
+  const colors = useColors();
+  const styles = useThemedStyles(makeStyles);
   const router = useRouter();
   const notifications = useNotifications();
   const markRead = useMarkNotificationsRead();
@@ -183,13 +188,13 @@ export function NotificationsScreen() {
   );
 }
 
-const styles = StyleSheet.create({
+const makeStyles = (colors: Palette) => StyleSheet.create({
   bell: { width: sizes.touchTarget, height: sizes.touchTarget, alignItems: 'center', justifyContent: 'center', borderRadius: sizes.touchTarget / 2 },
   badge: { position: 'absolute', top: 2, right: 0, minWidth: 18, height: 18, paddingHorizontal: 4, borderRadius: 9, backgroundColor: colors.danger, alignItems: 'center', justifyContent: 'center' },
   pressed: { opacity: 0.6 },
   row: { paddingHorizontal: spacing.lg, paddingVertical: spacing.md, gap: spacing.xs },
   rowHead: { flexDirection: 'row', alignItems: 'center', gap: spacing.sm },
-  dot: { width: 8, height: 8, borderRadius: 4, backgroundColor: colors.primary },
+  dot: { width: 8, height: 8, borderRadius: 4, backgroundColor: colors.link },
   grow: { flex: 1, minWidth: 0 },
   choice: { flexDirection: 'row', alignItems: 'center', gap: spacing.md, minHeight: sizes.touchTarget },
 });

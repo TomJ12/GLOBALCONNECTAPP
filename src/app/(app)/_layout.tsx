@@ -1,10 +1,11 @@
 import { Redirect, Stack } from 'expo-router';
 
 import { useSession } from '@/state/session';
-import { colors } from '@/theme';
+import { useColors } from '@/theme';
 
 /** Everything under (app) needs a session. Without one, go to sign-in. */
 export default function AppLayout() {
+  const colors = useColors();
   const signedIn = useSession((state) => state.session !== null);
   if (!signedIn) return <Redirect href="/sign-in" />;
   return (
