@@ -1,6 +1,6 @@
 import { useQueryClient } from '@tanstack/react-query';
 import { useRouter } from 'expo-router';
-import { LogOut } from 'lucide-react-native';
+import { FileText, LogOut } from 'lucide-react-native';
 import { useState } from 'react';
 import { StyleSheet, Switch, View } from 'react-native';
 
@@ -9,7 +9,7 @@ import { toProviderError } from '@/api/errors';
 import { FORCED_ERRORS, FORCED_ERROR_LABELS, type ForcedError } from '@/api/mockControls';
 import { AppearanceCard } from '@/components/AppearanceCard';
 import { AppText } from '@/components/AppText';
-import { DetailRow } from '@/components/Bits';
+import { DetailRow, IconCircle, ListRow } from '@/components/Bits';
 import { Button } from '@/components/Button';
 import { Card } from '@/components/Card';
 import { DeviceSignInCard } from '@/components/DeviceSignInCard';
@@ -135,6 +135,7 @@ function DeveloperPanel() {
 
 export function SettingsScreen() {
   const colors = useColors();
+  const styles = useThemedStyles(makeStyles);
   const router = useRouter();
   const session = useSession((state) => state.session);
   const signOut = useSession((state) => state.signOut);
@@ -184,6 +185,26 @@ export function SettingsScreen() {
             <DetailRow label="Signed in as" value={session.user.email || session.user.displayName} />
           </Card>
           <AppearanceCard />
+          <View style={styles.section}>
+            <AppText variant="title" accessibilityRole="header">
+              Documents
+            </AppText>
+            <Card padded={false}>
+              <ListRow
+                leading={
+                  <IconCircle tone="neutral">
+                    <FileText color={colors.link} size={20} />
+                  </IconCircle>
+                }
+                title="Statements"
+                subtitle="Download by account and period"
+                onPress={() => router.push('/statements')}
+                accessibilityLabel="Statements. Download by account and period"
+                showChevron
+                testID="open-statements"
+              />
+            </Card>
+          </View>
           <DeviceSignInCard />
           {getAuthClient().selfService ? <Button variant="secondary" label="Security: password, recovery codes, sessions" onPress={() => router.push('/security')} testID="open-security" /> : null}
           {getAuthClient().signOutEverywhere ? (
@@ -228,4 +249,5 @@ const makeStyles = (colors: Palette) => StyleSheet.create({
   control: { gap: spacing.sm },
   switchRow: { flexDirection: 'row', alignItems: 'center', gap: spacing.md, minHeight: 44 },
   grow: { flex: 1 },
+  section: { gap: spacing.sm },
 });

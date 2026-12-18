@@ -22,6 +22,7 @@ import { ResetPasswordScreen } from '@/screens/ResetPasswordScreen';
 import { SecurityScreen } from '@/screens/SecurityScreen';
 import { SettingsScreen } from '@/screens/SettingsScreen';
 import { SignInScreen } from '@/screens/SignInScreen';
+import { StatementsScreen } from '@/screens/StatementsScreen';
 import { APPEARANCE_STORAGE_KEY, useAppearance } from '@/state/appearance';
 import { useConfirmStore } from '@/state/confirm';
 import { useSession } from '@/state/session';
@@ -237,6 +238,7 @@ const CASES: Case[] = [
   { name: 'Notifications', element: <NotificationsScreen />, signedIn: true, ready: () => screen.findAllByRole('button') },
   { name: 'Security', element: <SecurityScreen />, signedIn: true, ready: () => screen.findAllByRole('button') },
   { name: 'Settings', element: <SettingsScreen />, signedIn: true, ready: () => screen.findByTestId('appearance-dark') },
+  { name: 'Statements', element: <StatementsScreen />, signedIn: true, ready: () => screen.findByText('Closing balance') },
   { name: 'Sign in', element: <SignInScreen />, fixed: true, ready: () => screen.findByTestId('sign-in-continue') },
   { name: 'Activate', element: <ActivateScreen />, fixed: true, ready: () => screen.findAllByRole('button') },
   { name: 'Reset password', element: <ResetPasswordScreen />, fixed: true, ready: () => screen.findByText('Reset your password') },

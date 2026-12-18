@@ -73,6 +73,36 @@ export const ownSessions = z.object({
 export const totpEnrolment: z.ZodType<TotpEnrolment> = z.object({ otpauthUri: z.string().startsWith('otpauth://'), secret: z.string().min(16) });
 export const activationResult: z.ZodType<ActivationResult> = z.object({ recoveryCodes: z.array(z.string().min(8)).min(1) });
 export const stepUpGrant = z.object({ token: z.string().min(20), expiresInSeconds: z.number().positive() });
+const statementExchange = z.object({ soldAmount: decimal, soldCurrency: z.string().length(3), boughtAmount: decimal, boughtCurrency: z.string().length(3), rate: decimal, rateBase: z.string().length(3), rateQuote: z.string().length(3) });
+export const statement = z.object({
+  reference: z.string().min(1),
+  generatedAt: z.string().min(1),
+  currency: z.string().length(3),
+  period: z.object({ from: z.string(), to: z.string() }),
+  issuer: z.object({ name: z.string(), addressLines: z.array(z.string()), phone: z.string(), email: z.string() }),
+  holder: z.object({ name: z.string(), addressLines: z.array(z.string()), accountNumber: z.string().nullable(), sortCode: z.string().nullable(), iban: z.string().nullable(), bic: z.string().nullable() }),
+  openingBalance: decimal,
+  moneyIn: decimal,
+  moneyOut: decimal,
+  closingBalance: decimal,
+  lines: z.array(
+    z.object({
+      date: z.string(),
+      postedAt: z.string(),
+      type: z.enum(['payment_received', 'payment_sent', 'exchange', 'fee', 'money_in', 'money_out']),
+      heading: z.string(),
+      counterparty: z.string().nullable(),
+      reference: z.string().nullable(),
+      id: z.string().nullable(),
+      exchange: statementExchange.nullable(),
+      moneyIn: decimal.nullable(),
+      moneyOut: decimal.nullable(),
+      balance: decimal,
+    }),
+  ),
+  disclosure: z.string(),
+});
+export const statements = z.object({ statements: z.array(statement) });
 export const registeredDevice = z.object({ id: z.string().min(1), name: z.string(), platform: z.enum(['ios', 'android']), addedAt: z.string(), lastUsedAt: z.string().nullable() });
 export const registeredDevices = z.object({ items: z.array(registeredDevice), max: z.number().int().positive() });
 export const deviceChallenge = z.object({ challengeId: z.string().min(1), message: z.string().min(1), expiresInSeconds: z.number().positive() });

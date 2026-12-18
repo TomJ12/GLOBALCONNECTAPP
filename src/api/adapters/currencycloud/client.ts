@@ -33,6 +33,7 @@ import type {
   QuoteRequest,
   RateHistory,
   RatePair,
+  StatementExchange,
   Transaction,
 } from '../../types';
 import {
@@ -340,6 +341,18 @@ export class CurrencycloudClient implements ProviderClient {
         };
       }),
     };
+  }
+
+  /**
+   * THE IN-APP DEMO ONLY: the terms of every conversion on the account, by its id, for the demo's statements. The
+   * demo has no server and no margin: the rate the mock booked IS the rate the demo showed. The Global Connect
+   * server never calls this: it describes an exchange from its own record of the client's side (and nothing else).
+   */
+  async conversionTermsForDemo(): Promise<Map<string, StatementExchange>> {
+    const rows = await this.allPages(rawFindConversions, 'GET', '/v2/conversions/find', { order: 'created_at', order_asc_desc: 'desc' }, (page) => ({ items: page.conversions, nextPage: page.pagination.next_page }));
+    return new Map(
+      rows.items.map(mapConversion).map((conversion) => [conversion.id, { soldAmount: conversion.sellAmount, soldCurrency: conversion.sellCurrency, boughtAmount: conversion.buyAmount, boughtCurrency: conversion.buyCurrency, rate: conversion.rate, rateBase: conversion.rateBase, rateQuote: conversion.rateQuote }]),
+    );
   }
 
   // --- Rates and conversions --------------------------------------------------

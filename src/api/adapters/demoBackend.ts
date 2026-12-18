@@ -11,15 +11,20 @@
  * rules (password hashing, authenticator codes, lockout, step-up tokens) live
  * in server/.
  */
+import { disclosures } from '@/config/disclosures';
+import { ISSUER } from '@/config/issuer';
 import { fakeSignature } from '@/device/fakeDeviceKeyStore';
 import { enrolmentMessage, payloadHash } from '@/device/messages';
+import { buildStatement, StatementError, statementReference } from '@/statements/build';
+import { statementsCsv } from '@/statements/csv';
+import { londonDateOf, periodBounds, periodProblem } from '@/statements/period';
 
-import type { AuthClient, DeviceKeysClient } from '../auth';
+import type { AuthClient, DeviceKeysClient, StatementsClient } from '../auth';
 import { canonicalJson } from '../canonical';
 import { ProviderError } from '../errors';
 import type { MockControls } from '../mockControls';
 import type { ProviderClient } from '../provider';
-import type { ActivationResult, ActivationStart, CodeMethod, DeviceChallenge, LoginChallenge, Session, SessionUser, SignInResult, StepUpAction, TotpEnrolment } from '../types';
+import type { ActivationResult, ActivationStart, CodeMethod, DeviceChallenge, LoginChallenge, Session, SessionUser, SignInResult, Statement, StatementRequest, StepUpAction, TotpEnrolment } from '../types';
 import { CurrencycloudClient } from './currencycloud/client';
 import { MockCurrencycloudServer } from './currencycloud/mockServer';
 
@@ -176,7 +181,55 @@ export function createDemoBackend(options: DemoBackendOptions): DemoBackend {
     },
   };
 
+  /**
+   * STATEMENTS, IN THE DEMO: made on the device from the sample ledger by the same function the server uses
+   * (statements/build.ts), with the same checks, so the screen, the PDF and the spreadsheet can all be tried
+   * without a server. The same rules for the period (whole London days, not in the future, twelve months at most).
+   */
+  const DEMO_MAX_MONTHS = 12;
+  const DEMO_MAX_ENTRIES = 5000;
+  let statementsMade = 0;
+  const makeStatements = async (request: StatementRequest): Promise<Statement[]> => {
+    if (!user) throw new ProviderError('unauthorized');
+    const at = (options.clientNow ?? options.now ?? Date.now)();
+    if (!/^([A-Za-z]{3}|all)$/.test(request.currency)) throw new ProviderError('validation', { fields: ['currency'] });
+    const problem = periodProblem(request.from, request.to, londonDateOf(at), DEMO_MAX_MONTHS);
+    if (problem) throw new ProviderError('validation', { reason: 'statement_period', fields: problem === 'from' ? ['from'] : problem === 'to' || problem === 'future' ? ['to'] : ['from', 'to'] });
+    const held = (await client.listBalances()).map((balance) => balance.currency).sort();
+    const currencies = request.currency === 'all' ? held : [request.currency.toUpperCase()];
+    if (currencies.some((currency) => !held.includes(currency))) throw new ProviderError('not_found');
+    const { startMs, endMs } = periodBounds(request.from, request.to);
+    const [profile, exchanges] = [await client.getCompanyProfile(), await client.conversionTermsForDemo()];
+    const made: Statement[] = [];
+    for (const currency of currencies) {
+      const ledger = await client.getLedger({ currency, from: new Date(startMs).toISOString(), to: new Date(endMs).toISOString(), maxEntries: DEMO_MAX_ENTRIES });
+      const account = await client.getAccountDetails(currency).catch(() => null);
+      statementsMade += 1;
+      try {
+        made.push(
+          buildStatement({
+            // (A demo reference: the same form, numbered rather than random.)
+            reference: statementReference(at, `DEMO${String(statementsMade).padStart(4, '0')}`),
+            generatedAt: new Date(at).toISOString(),
+            period: { from: request.from, to: request.to },
+            issuer: { name: ISSUER.name, addressLines: [...ISSUER.addressLines], phone: ISSUER.phone, email: ISSUER.email },
+            holder: { name: profile.companyName, addressLines: profile.address ?? [], accountNumber: account?.accountNumber ?? null, sortCode: account?.sortCode ?? null, iban: account?.iban ?? null, bic: account?.bic ?? null },
+            disclosure: disclosures.regulatoryFooter,
+            ledger,
+            exchangeOf: (entry) => (entry.relatedId ? (exchanges.get(entry.relatedId) ?? null) : null),
+          }),
+        );
+      } catch (cause) {
+        if (cause instanceof StatementError) throw new ProviderError('server', { reason: 'statement_unreconciled', cause });
+        throw cause;
+      }
+    }
+    return made;
+  };
+  const statements: StatementsClient = { get: makeStatements, csv: async (request) => statementsCsv(await makeStatements(request)) };
+
   const auth: AuthClient = {
+    statements,
     deviceKeys: withDeviceKeys ? deviceKeys : null,
     /** As the server does: a fresh CODE, then every phone of the person is removed and they are signed out. */
     async signOutEverywhere() {

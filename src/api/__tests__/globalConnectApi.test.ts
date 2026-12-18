@@ -149,6 +149,49 @@ describe('GlobalConnectApi', () => {
     expect(calls.at(-1)?.headers['X-Step-Up-Token']).toBeUndefined();
   });
 
+  it('statements: asks for the account and period, checks the sums of what arrives before anything is shown, and takes the spreadsheet as text', async () => {
+    const statement = {
+      reference: 'GC-ST-20261218-ABCDEFGH',
+      generatedAt: '2026-12-18T09:30:00.000Z',
+      currency: 'EUR',
+      period: { from: '2026-11-17', to: '2026-12-17' },
+      issuer: { name: 'Global Connect', addressLines: ['35/37 Ludgate Hill'], phone: '+44 203 667 3000', email: 'info@globalconnect.co.uk' },
+      holder: { name: 'Northfield Trading Ltd', addressLines: [], accountNumber: null, sortCode: null, iban: null, bic: null },
+      openingBalance: '100.00',
+      moneyIn: '10.00',
+      moneyOut: '0.00',
+      closingBalance: '110.00',
+      lines: [{ date: '2026-11-20', postedAt: '2026-11-20T10:00:00.000Z', type: 'payment_received', heading: 'Payment received', counterparty: 'A payer', reference: null, id: null, exchange: null, moneyIn: '10.00', moneyOut: null, balance: '110.00' }],
+      disclosure: '[REGULATORY DISCLOSURE]',
+    };
+    const query = '?currency=EUR&from=2026-11-17&to=2026-12-17';
+    const csv = '\uFEFF"statement_reference","currency"\r\n"GC-ST-20261218-ABCDEFGH","EUR"\r\n';
+    const { api, calls } = setup({ ...signedIn, [`GET /statements${query}`]: { body: { statements: [statement] } }, [`GET /statements${query}&format=csv`]: { body: csv } });
+    await api.completeSignIn('c1', '123456', 'totp');
+    const request = { currency: 'EUR', from: '2026-11-17', to: '2026-12-17' };
+    expect(await api.statements.get(request)).toEqual([statement]);
+    expect(calls.at(-1)).toMatchObject({ url: `https://api.test/v1/statements${query}`, method: 'GET' });
+    expect(calls.at(-1)?.headers.Authorization).toBe(`Bearer ${'t'.repeat(40)}`);
+    expect(await api.statements.csv(request)).toBe(csv);
+    expect(calls.at(-1)?.headers.Accept).toBe('text/csv');
+
+    // A statement whose sums do not hold is not handed on, wherever the fault arose.
+    for (const wrong of [{ ...statement, closingBalance: '110.01' }, { ...statement, moneyIn: '11.00' }, { ...statement, lines: [{ ...statement.lines[0], balance: '109.00' }] }]) {
+      const tampered = setup({ ...signedIn, [`GET /statements${query}`]: { body: { statements: [wrong] } } });
+      await tampered.api.completeSignIn('c1', '123456', 'totp');
+      await expect(tampered.api.statements.get(request)).rejects.toMatchObject({ kind: 'server', reason: 'statement_unreconciled' });
+    }
+    // Something that is not a statement, or not the spreadsheet, is not passed off as one.
+    const odd = setup({ ...signedIn, [`GET /statements${query}`]: { body: { statements: [{ ...statement, openingBalance: 100 }] } }, [`GET /statements${query}&format=csv`]: { body: '<html>Sign in</html>' } });
+    await odd.api.completeSignIn('c1', '123456', 'totp');
+    await expect(odd.api.statements.get(request)).rejects.toMatchObject({ kind: 'malformed_response' });
+    await expect(odd.api.statements.csv(request)).rejects.toMatchObject({ kind: 'malformed_response' });
+    // The backend's refusals arrive with their reasons.
+    const refused = setup({ ...signedIn, [`GET /statements${query}`]: { status: 400, body: { error: { kind: 'validation', reason: 'statement_too_long' } } } });
+    await refused.api.completeSignIn('c1', '123456', 'totp');
+    await expect(refused.api.statements.get(request)).rejects.toMatchObject({ kind: 'validation', reason: 'statement_too_long' });
+  });
+
   it('times out a request that never answers', async () => {
     const hang = ((_url: string, init: { signal: AbortSignal }) =>
       new Promise((_resolve, reject) => init.signal.addEventListener('abort', () => reject(new Error('aborted'))))) as unknown as typeof fetch;

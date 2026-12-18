@@ -5,7 +5,7 @@ import { disclosures } from '@/config/disclosures';
 
 const SRC = path.resolve(__dirname, '..');
 /** Provider names may appear in adapter code and tests, never in anything that renders. */
-const UI_DIRS = ['app', 'components', 'screens', 'config', 'state', 'hooks', 'lib', 'theme', 'alerts'];
+const UI_DIRS = ['app', 'components', 'screens', 'config', 'state', 'hooks', 'lib', 'theme', 'alerts', 'statements'];
 const PROVIDER_NAMES = /currency\s?cloud|equals|ibanfirst|sciopay|gc partners|barclays|universe money|visa\b/i;
 
 function filesUnder(dir: string): string[] {

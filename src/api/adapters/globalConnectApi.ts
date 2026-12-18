@@ -11,7 +11,9 @@ import type { AlertsStore, RateAlert } from '@/alerts/AlertsStore';
 
 import { enrolmentMessage } from '@/device/messages';
 
-import type { AuthClient, DeviceKeysClient, NotificationsClient, SelfServiceClient } from '../auth';
+import { assertReconciles } from '@/statements/build';
+import { CSV_BOM } from '@/statements/csv';
+import type { AuthClient, DeviceKeysClient, NotificationsClient, SelfServiceClient, StatementsClient } from '../auth';
 import { canonicalJson } from '../canonical';
 import { isProviderErrorReason, ProviderError, type ProviderErrorKind } from '../errors';
 import type { ProviderClient } from '../provider';
@@ -26,6 +28,7 @@ import type {
   Session,
   SignInResult,
   StepUpAction,
+  StatementRequest,
 } from '../types';
 
 export const DEFAULT_REQUEST_TIMEOUT_MS = 20_000;
@@ -98,6 +101,23 @@ export class GlobalConnectApi implements ProviderClient, AuthClient {
   }
 
   private async call<S extends z.ZodType>(schema: S, method: 'GET' | 'POST', path: string, options: CallOptions = {}): Promise<z.infer<S>> {
+    const text = await this.text(method, path, options);
+    let json: unknown;
+    try {
+      json = text === '' ? null : JSON.parse(text);
+    } catch (cause) {
+      throw new ProviderError('malformed_response', { detail: 'Response was not valid JSON', cause });
+    }
+    const result = schema.safeParse(json);
+    if (!result.success) {
+      const where = result.error.issues.slice(0, 5).map((issue) => issue.path.join('.') || '(root)');
+      throw new ProviderError('malformed_response', { detail: `Unexpected response shape at: ${where.join(', ')}` });
+    }
+    return result.data;
+  }
+
+  /** One request; the body of a successful answer as text. Every failure is a ProviderError. */
+  private async text(method: 'GET' | 'POST', path: string, options: CallOptions & { accept?: string } = {}): Promise<string> {
     const doFetch = this.options.fetch ?? fetch;
     const timeoutMs = this.options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
     const controller = new AbortController();
@@ -113,7 +133,7 @@ export class GlobalConnectApi implements ProviderClient, AuthClient {
         method,
         signal: controller.signal,
         headers: {
-          Accept: 'application/json',
+          Accept: options.accept ?? 'application/json',
           ...(options.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
           ...(this.token && !options.anonymous ? { Authorization: `Bearer ${this.token}` } : {}),
           ...options.headers,
@@ -129,18 +149,7 @@ export class GlobalConnectApi implements ProviderClient, AuthClient {
       clearTimeout(timer);
     }
     if (status < 200 || status >= 300) throw errorFrom(status, text);
-    let json: unknown;
-    try {
-      json = text === '' ? null : JSON.parse(text);
-    } catch (cause) {
-      throw new ProviderError('malformed_response', { detail: 'Response was not valid JSON', cause });
-    }
-    const result = schema.safeParse(json);
-    if (!result.success) {
-      const where = result.error.issues.slice(0, 5).map((issue) => issue.path.join('.') || '(root)');
-      throw new ProviderError('malformed_response', { detail: `Unexpected response shape at: ${where.join(', ')}` });
-    }
-    return result.data;
+    return text;
   }
 
   private grantKey(action: StepUpAction, payload: unknown): string {
@@ -230,6 +239,29 @@ export class GlobalConnectApi implements ProviderClient, AuthClient {
     // Every session is over, this one included.
     this.token = null;
     this.grants.clear();
+  };
+
+  // --- Statements --------------------------------------------------------------------------------
+
+  private static statementQuery(request: StatementRequest): string {
+    return `currency=${encodeURIComponent(request.currency)}&from=${encodeURIComponent(request.from)}&to=${encodeURIComponent(request.to)}`;
+  }
+  readonly statements: StatementsClient = {
+    get: async (request) => {
+      const made = (await this.call(schemas.statements, 'GET', `/statements?${GlobalConnectApi.statementQuery(request)}`)).statements;
+      // What arrives is checked again before anything is printed from it: a statement whose sums do not hold is not shown.
+      try {
+        for (const statement of made) assertReconciles(statement);
+      } catch (cause) {
+        throw new ProviderError('server', { reason: 'statement_unreconciled', cause });
+      }
+      return made;
+    },
+    csv: async (request) => {
+      const text = await this.text('GET', `/statements?${GlobalConnectApi.statementQuery(request)}&format=csv`, { accept: 'text/csv' });
+      if (!text.startsWith(`${CSV_BOM}"statement_reference"`)) throw new ProviderError('malformed_response', { detail: 'Not a statement spreadsheet' });
+      return text;
+    },
   };
 
   // --- Notifications and rate alerts (kept by the server) ---------------------------------------

@@ -463,7 +463,7 @@ export function loadConfig(env: Env = process.env): Config {
     readRequestsPerMinute: 600,
     statementMaxMonths: numberOf('STATEMENT_MAX_MONTHS', 12, 1, 36),
     statementMaxEntries: numberOf('STATEMENT_MAX_ENTRIES', 5000, 100, 50_000),
-    statementsPerMinute: numberOf('STATEMENTS_PER_MINUTE', 10, 1, 600),
+    statementsPerMinute: numberOf('STATEMENTS_PER_MINUTE', 30, 1, 600),
     providers,
   };
 }

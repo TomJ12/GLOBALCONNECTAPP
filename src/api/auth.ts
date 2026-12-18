@@ -8,21 +8,7 @@
  */
 import type { AlertsStore } from '@/alerts/AlertsStore';
 
-import type {
-  ActivationResult,
-  AppNotification,
-  NotificationEmailChoices,
-  ActivationStart,
-  CodeMethod,
-  LoginChallenge,
-  DeviceChallenge,
-  RegisteredDevice,
-  Session,
-  SignInResult,
-  StepUpAction,
-  OwnSession,
-  TotpEnrolment,
-} from './types';
+import type { ActivationResult, ActivationStart, AppNotification, CodeMethod, DeviceChallenge, LoginChallenge, NotificationEmailChoices, OwnSession, RegisteredDevice, Session, SignInResult, Statement, StatementRequest, StepUpAction, TotpEnrolment } from './types';
 
 /**
  * What a person can do about their own account without Global Connect staff:
@@ -84,7 +70,17 @@ export interface DeviceKeysClient {
   discardAuthorization(action: StepUpAction, payload: unknown): void;
 }
 
+/**
+ * Statements of the company's currency accounts. `get` is the statement itself (the one source of truth: the PDF
+ * is printed from it on the device); `csv` is the same statement as a spreadsheet, made by the backend.
+ */
+export interface StatementsClient {
+  get(request: StatementRequest): Promise<Statement[]>;
+  csv(request: StatementRequest): Promise<string>;
+}
+
 export interface AuthClient {
+  readonly statements: StatementsClient;
   /** Null where the backend has no such thing (the in-app demo, unless a test turns it on). */
   readonly deviceKeys: DeviceKeysClient | null;
   /**
