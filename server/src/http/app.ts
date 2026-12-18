@@ -746,12 +746,15 @@ export async function buildApp(deps: AppDeps) {
         const raw = request.query as Record<string, unknown>;
         const format = raw.format === undefined || raw.format === 'json' ? 'json' : raw.format === 'csv' ? 'csv' : null;
         if (!format) throw new ApiError('validation', { fields: ['format'] });
-        const query = statements.parse(raw);
         const who = partyOf(context.user);
         const target = { type: 'company' as const, id: context.company.id, label: context.company.name };
-        const detail = { currency: query.currency, from: query.from, to: query.to, format };
+        // (What was asked for, letters, digits and dashes only and cut to size: a request that is refused is on record too.)
+        const asked = (value: unknown, length: number) => (typeof value === 'string' ? value.replace(/[^A-Za-z0-9-]/g, '').slice(0, length) : '');
+        let detail = { currency: asked(raw.currency, 8), from: asked(raw.from, 10), to: asked(raw.to, 10), format };
         let made: Statement[];
         try {
+          const query = statements.parse(raw);
+          detail = { ...detail, currency: query.currency };
           made = await withProvider(context, (provider) => statements.make(context.company, provider, query));
         } catch (error) {
           await auth.record('client.statement.download', 'failure', who, request.ip, { ...detail, reason: error instanceof ApiError ? (error.options.reason ?? error.kind) : isProviderError(error) ? (error.reason ?? error.kind) : 'error' }, target);
@@ -1073,7 +1076,7 @@ export async function buildApp(deps: AppDeps) {
     { prefix: '/v1' },
   );
 
-  const opsRoutes = await registerOps(app, { config, stores: deps.stores, auth, opsAuth, registry, mail, notices, authenticatorResets, rates, notifier, alerts, now, limitAttempts });
+  const opsRoutes = await registerOps(app, { config, stores: deps.stores, auth, opsAuth, registry, mail, notices, authenticatorResets, rates, notifier, alerts, now, limitAttempts, statements, limitStatements: (key) => byStatement(key, config.statementsPerMinute) });
   // Null when no ADMIN_TOKEN is set: the operator commands are then off.
   const admin = config.adminToken ? await buildAdminApp({ config, stores: deps.stores, auth, opsAuth, mail, now }) : null;
 

@@ -68,6 +68,17 @@ export class MockEqualsServer implements EqualsTransport {
     return this.state.accountId;
   }
 
+  /** MOCK ONLY (tests): money arrives in (or leaves) one account now; and that account's ledger as stored, newest first. */
+  receive(accountId: string, input: { currency: string; amount: string; sender?: string; reference?: string; direction?: 'in' | 'out'; type?: string }): void {
+    const own = this.states.get(accountId);
+    if (!own) throw new Error(`No mock account ${accountId}`);
+    this.state = own;
+    this.move(input.currency.toUpperCase(), new Big(input.amount).times(input.direction === 'out' ? -1 : 1), { type: input.type ?? 'deposit', description: 'Customer payment', reference: input.reference, counterpartyName: input.sender });
+  }
+  ledgerForTests(accountId: string): Json[] {
+    return this.states.get(accountId)?.activity ?? [];
+  }
+
   /** TESTS ONLY: what happens to the NEXT request that creates a payment. `lost_response`: made, but the answer never arrives. `applied_late`: no answer, and the request only reaches the provider when `releaseLate` is called. `no_answer`: never made. */
   paymentFault: 'lost_response' | 'applied_late' | 'no_answer' | null = null;
   /** TESTS ONLY: how many requests to create a payment have been made (whatever came of them). */

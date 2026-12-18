@@ -31,7 +31,7 @@
  * starts a client session.
  */
 import Big from 'big.js';
-import { createHmac } from 'node:crypto';
+import { createHash, createHmac } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
@@ -43,7 +43,12 @@ import type { UserRole } from '@/api/types';
 import { reasonOf, type AuthService } from '../auth/service';
 import type { Config } from '../config';
 import { deviceRef, randomToken, safeEqual, sha256 } from '../crypto';
+import { isProviderError } from '@/api/errors';
+import { lastMonth } from '@/statements/period';
+import { STATEMENT_CSS, statementHtml } from '@/statements/template';
+
 import { ApiError } from '../errors';
+import type { Statements } from '../statements/service';
 import { maskEmail } from '../mailer';
 import { MAIL_MAX_ATTEMPTS, type MailQueue } from '../mail/queue';
 import { activationMail, mailOf } from '../mail/templates';
@@ -75,7 +80,13 @@ export interface OpsDeps {
   alerts: RateAlerts;
   now: () => number;
   limitAttempts: (request: FastifyRequest) => Promise<void>;
+  statements: Statements;
+  /** Counts one statement against this key's allowance for the minute; throws `rate_limited` beyond it. */
+  limitStatements: (key: string) => void;
 }
+
+/** The printable statement is a whole document of its own: its one style block is allowed by its hash, and nothing else is allowed at all. */
+export const STATEMENT_PAGE_CSP = `default-src 'none'; style-src 'sha256-${createHash('sha256').update(STATEMENT_CSS).digest('base64')}'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`;
 
 const CLIENT_ROLES: UserRole[] = ['creator', 'approver', 'admin'];
 const OPS_ROLES: OpsRole[] = ['ops', 'ops_admin'];
@@ -174,6 +185,8 @@ const asset = (relative: string): Buffer | null => {
 export async function registerOps(app: FastifyInstance, deps: OpsDeps): Promise<{ method: string; url: string }[]> {
   const { config, stores, auth, opsAuth, registry, mail, notices, authenticatorResets, rates, notifier, alerts, now, limitAttempts } = deps;
   const routes: { method: string; url: string }[] = [];
+  /** Replies that are a printable statement: they are sent under the statement page's own policy. */
+  const statementPages = new WeakSet<FastifyReply>();
   // Outside development OPS_URL must be https (config.ts), so the cookie is always Secure there.
   const secure = config.opsUrl.startsWith('https://');
   // With Secure the cookies take the __Host- prefix (which requires Path=/): a sibling subdomain cannot plant or overwrite them.
@@ -203,7 +216,8 @@ export async function registerOps(app: FastifyInstance, deps: OpsDeps): Promise<
         done(null, Object.fromEntries(new URLSearchParams(body as string)));
       });
       ops.addHook('onSend', async (_request, reply) => {
-        reply.header('Content-Security-Policy', "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'");
+        // (One page has its own, stricter still: the printable statement, a whole document with one style block allowed by its hash.)
+        reply.header('Content-Security-Policy', statementPages.has(reply) ? STATEMENT_PAGE_CSP : "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'");
         reply.header('X-Frame-Options', 'DENY');
         reply.header('Referrer-Policy', 'no-referrer');
         reply.header('Cache-Control', 'no-store');
@@ -1392,7 +1406,8 @@ export async function registerOps(app: FastifyInstance, deps: OpsDeps): Promise<
           layout(
             chromeOf(ctx, company.name, flashOf(request)),
             h`<div class="grid"><div class="card"><h2>Details ${tag(!company.deactivatedAt, 'Active', 'Deactivated')}</h2><form method="post" action="/ops/companies/${company.id}">${csrfInput(ctx)}${companyFields(company)}<p class="muted">${config.fourEyes ? 'A rename needs approval by a second staff member. ' : ''}Changing the provider, account id or contact id needs an ops admin${config.fourEyes ? ' and approval by a second ops admin' : ''}, and ends the sessions of everyone attached to this company.${company.previousName && company.renamedAt ? ` Named “${company.previousName}” until ${when(company.renamedAt)}.` : ''}</p><button>${config.fourEyes ? 'Request: save changes' : 'Save changes'}</button></form></div>
-<div><div class="card"><h2>People</h2><table><tr><th>Name</th><th>Email</th><th>Role</th></tr>${users.map(({ role, user }) => user && h`<tr><td><a href="/ops/users/${user.id}">${user.name}</a></td><td>${user.email}</td><td>${role}</td></tr>`)}</table>${users.length === 0 && h`<p class="muted">Nobody yet. Attach people from their client user page.</p>`}</div>
+<div><div class="card"><h2>Statement</h2><p class="muted">The same statement the client can download, as a page to print: one currency account (or all of them) for a period of whole days, London time. Viewing one is recorded.</p><form method="get" action="/ops/companies/${company.id}/statement"><label>Currency <input name="currency" value="all" maxlength="3" required pattern="[A-Za-z]{3}"></label><p class="muted">A three-letter code, or “all”.</p><div class="row"><label>From <input type="date" name="from" value="${lastMonth(now()).from}" required></label><label>To <input type="date" name="to" value="${lastMonth(now()).to}" required></label></div><button>View statement</button></form></div>
+<div class="card"><h2>People</h2><table><tr><th>Name</th><th>Email</th><th>Role</th></tr>${users.map(({ role, user }) => user && h`<tr><td><a href="/ops/users/${user.id}">${user.name}</a></td><td>${user.email}</td><td>${role}</td></tr>`)}</table>${users.length === 0 && h`<p class="muted">Nobody yet. Attach people from their client user page.</p>`}</div>
 <div class="card"><h2>Payment approvals</h2><p>Now: <strong>${required} required</strong>. ${APPROVAL_LABELS[required] ?? ''}.</p>${gap ? h`<p class="warn">${gap}</p>` : ''}${form(
               ctx,
               `/ops/companies/${company.id}/approvals`,
@@ -2137,6 +2152,33 @@ ${
         },
         true,
       );
+
+      // --- A company's statement, as a page to print ----------------------------------------------------------
+      // The SAME statement the client downloads (the same service makes it, with the same checks), printed by the
+      // same template, server-side, everything escaped. Read-only: staff get no new power from it. Each view is
+      // on record (who, which company, which account, which period), and they are counted per member of staff.
+      page('/companies/:id/statement', {}, async (ctx, request, reply) => {
+        const company = await companyOf((request.params as { id: string }).id);
+        const raw = request.query as Record<string, unknown>;
+        // (What was typed, for the record: letters, digits and dashes only, cut to size.)
+        const typed = (value: unknown, length: number) => (typeof value === 'string' ? value.replace(/[^A-Za-z0-9-]/g, '').slice(0, length) : '');
+        const detail = { currency: typed(raw.currency, 8), from: typed(raw.from, 10), to: typed(raw.to, 10) };
+        try {
+          deps.limitStatements(`staff:${ctx.user.id}`);
+          const query = deps.statements.parse(raw);
+          const made = await deps.statements.make(company, await registry.forCompany(company), query);
+          await append(opsParty(ctx.user), 'ops.company.statement.view', 'success', companyParty(company), request.ip, { ...detail, currency: query.currency, statements: String(made.length), transactions: String(made.reduce((sum, item) => sum + item.lines.length, 0)), references: made.map((item) => item.reference).join(' ') });
+          // A whole document: nothing but its one style block (by hash), no script, no image, nothing loaded.
+          statementPages.add(reply);
+          return send(reply, 200, statementHtml(made, { logo: null }));
+        } catch (error) {
+          const reason = error instanceof ApiError ? (error.options.reason ?? error.kind) : isProviderError(error) ? (error.reason ?? error.kind) : 'error';
+          await append(opsParty(ctx.user), 'ops.company.statement.view', 'failure', companyParty(company), request.ip, { ...detail, reason });
+          if (error instanceof ApiError && error.kind === 'validation') throw new OpsError(reason === 'statement_too_long' ? 'There are too many transactions in that period for one statement. Choose a shorter period.' : 'That currency or period cannot be used. The currency is a three-letter code or “all”; the period is whole days, not in the future, starting on or before the day it ends, and no longer than the longest period allowed.');
+          if (reason === 'statement_unreconciled') throw new OpsError('This statement was NOT produced: the figures the provider returned for that period do not add up. Nothing was issued. It has been logged.', 502, 'server');
+          throw error;
+        }
+      });
 
       // --- Audit log: read only. There is no route that changes or removes an entry. ---
       // --- Mail --------------------------------------------------------------------

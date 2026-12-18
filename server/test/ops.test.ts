@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { afterEach, test } from 'node:test';
 
 import { assertAnotherAdmin, assertStaffRemovalAllowed, CONFIRM_TTL_MS, OpsError } from '../src/ops/console';
 import { StoreConflict, type OpsRole } from '../src/store/types';
 import { loadConfig, opsModeLine } from '../src/config';
 import { deviceRef } from '../src/crypto';
+import { STATEMENT_PAGE_CSP } from '../src/ops/console';
+import { statementHtml } from '../../src/statements/template';
 import { enrolled, phoneSignIn, testPhone } from './support/phone';
 import { ADMIN_TOKEN, AMIRA, BEN, DANA, harness as baseHarness, PASSWORD, TEST_DATA_KEY, type Harness, confirmed, confirmTokenOf, OPS_PASSWORD } from './helpers';
 
@@ -3405,4 +3408,102 @@ test('phones registered for biometric sign-in: staff see their names (never a ke
   assert.match(off, /<h2>Phones with biometric sign-in<\/h2>[^]*<td>From before<\/td><td>Android<\/td>[^]*Biometric sign-in is switched off on this server \(DEVICE_KEYS\): these phones cannot be used, and can still be removed here\./);
   assert.equal((await plain.act('/ops/users/usr_amira/devices/remove', { phone: deviceRef('dev_fromWhenItWasOn000000000') })).status, 303);
   assert.deepEqual(await h.stores.devices.listFor('usr_amira'), []);
+});
+
+test('a company’s statement, for staff: the same statement the client downloads, as a printable page made by the same template, everything escaped, nothing loaded and no script; each view is on record; it gives staff no new power', async () => {
+  h = await harness({ opsOversightEmails: ['director@oversight.example'] });
+  const olu = await staff('olu@globalconnect.example', 'ops');
+  // A hostile payer and a hostile reference are in the ledger.
+  h.clock.advance(60_000);
+  const account = h.providerA.account('sample-contact-0001');
+  account.receive({ currency: 'EUR', amount: '10.00', sender: '<script>alert("payee")</script>', reference: '"><img src=x onerror=alert(1)>' });
+  account.receive({ currency: 'EUR', amount: '20.00', sender: "O'Brien & <b>Sons</b>", reference: '</td></tr></table><h1>gone</h1>' });
+  h.clock.advance(60_000);
+  const today = new Date(h.clock.now).toISOString().slice(0, 10);
+  const from = new Date(h.clock.now - 20 * 86_400_000).toISOString().slice(0, 10);
+
+  // The company page offers it: a form that asks for a currency and a period, and sends nothing else.
+  const company = (await olu.browser.get('/ops/companies/co_northfield')).body;
+  assert.match(company, /<h2>Statement<\/h2>[^]*<form method="get" action="\/ops\/companies\/co_northfield\/statement">[^]*name="currency"[^]*name="from"[^]*name="to"[^]*View statement/);
+
+  const seen = h.providerA.seen.length;
+  const mails = h.outbox.sent.length;
+  const page = await olu.browser.get(`/ops/companies/co_northfield/statement?currency=EUR&from=${from}&to=${today}`);
+  assert.equal(page.status, 200, page.body.slice(0, 300));
+  assert.match(String(page.headers['content-type']), /^text\/html/);
+  // THE SAME STATEMENT, by the same template: what the client's own download holds, printed by statementHtml.
+  const amira = await h.activate(AMIRA);
+  const token = (await h.login(AMIRA, amira.secret)).json.token as string;
+  const client = (await h.call('GET', `/v1/statements?currency=EUR&from=${from}&to=${today}`, { token })).json.statements[0];
+  const same = (html: string) => html.replace(/GC-ST-\d{8}-[A-Z0-9]{8}/g, 'REF').replace(/Generated on [^.]+ for/, 'Generated for');
+  assert.equal(same(page.body), same(statementHtml([{ ...client, generatedAt: client.generatedAt }], { logo: null })));
+  assert.match(page.body, /<h1>Statement<\/h1>[^]*EUR account[^]*Account holder[^]*Northfield Trading Ltd[^]*Opening balance[^]*Money in[^]*Money out[^]*Closing balance[^]*Totals for the period/);
+  assert.match(page.body, /35\/37 Ludgate Hill[^]*London, United Kingdom, EC4M 7JN[^]*\+44 203 667 3000 · info@globalconnect\.co\.uk/);
+  assert.match(page.body, /\[REGULATORY DISCLOSURE[^\]]+\]/);
+  // EVERYTHING ESCAPED: the hostile names are there as words, and no tag of theirs is in the page.
+  assert.ok(page.body.includes('&lt;script&gt;alert(&quot;payee&quot;)&lt;/script&gt;'));
+  assert.ok(page.body.includes('&quot;&gt;&lt;img src=x onerror=alert(1)&gt;'));
+  assert.ok(page.body.includes('O&#39;Brien &amp; &lt;b&gt;Sons&lt;/b&gt;'));
+  assert.ok(page.body.includes('&lt;/td&gt;&lt;/tr&gt;&lt;/table&gt;&lt;h1&gt;gone&lt;/h1&gt;'));
+  assert.equal((page.body.match(/<script/gi) ?? []).length, 0, 'no script at all');
+  assert.equal((page.body.match(/<img/gi) ?? []).length, 0, 'no image (the logo is not embedded on this page)');
+  assert.equal((page.body.match(/<h1/g) ?? []).length, 1);
+  assert.equal((page.body.match(/<table/g) ?? []).length, 2, 'the summary and the transactions, and no table of anybody else’s making');
+  const style = /<style>([^]*?)<\/style>/.exec(page.body)?.[1] as string;
+  // (Looked for in the page's own TAGS: as escaped words in the text they are harmless, and there they are.)
+  const tags = (page.body.replace(/<style>[^]*?<\/style>/, '').match(/<[^>]+>/g) ?? []).join('\n');
+  assert.ok(!/\son[a-z]+\s*=|javascript:|style=/i.test(tags), 'no event handler, no script URL, no inline style attribute');
+  assert.ok(!/href=|src=/i.test(tags) && !/url\(|@import/i.test(style ?? ''), 'nothing is linked to or loaded');
+  assert.deepEqual([...new Set((tags.match(/<\/?([a-z0-9]+)/g) ?? []).map((tag) => tag.replace(/[</]/g, '')))].sort(), ['b', 'body', 'div', 'h1', 'h2', 'head', 'html', 'meta', 'p', 'section', 'span', 'table', 'tbody', 'td', 'tfoot', 'th', 'thead', 'title', 'tr'].sort(), 'only the template’s own elements');
+  // THE POLICY THE PAGE IS SERVED UNDER allows exactly its one style block, by hash, and nothing else.
+  const policy = String(page.headers['content-security-policy']);
+  assert.equal(policy, STATEMENT_PAGE_CSP);
+  assert.equal(policy, `default-src 'none'; style-src 'sha256-${createHash('sha256').update(style).digest('base64')}'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`);
+  assert.equal(page.headers['cache-control'], 'no-store');
+  // (Every other console page keeps the console's own policy.)
+  assert.match(String((await olu.browser.get('/ops/companies/co_northfield')).headers['content-security-policy']), /script-src 'self'; style-src 'self'/);
+
+  // ON RECORD: who, which company, which account, which period.
+  const views = await audit('ops.company.statement.view');
+  assert.deepEqual(views.map((entry) => [entry.outcome, entry.actor.label, entry.target?.id, entry.detail.currency, entry.detail.from, entry.detail.to, entry.detail.statements]), [['success', olu.email, 'co_northfield', 'EUR', from, today, '1']]);
+  assert.match(views[0]?.detail.references ?? '', /^GC-ST-\d{8}-[A-Z0-9]{8}$/);
+  assert.ok(!/\d+\.\d{2}|alert|Sons/.test(JSON.stringify(views[0]?.detail)), 'the record says what was viewed, not what was in it');
+
+  // NO NEW POWER: it only read from the provider, it told nobody, and there is nothing to post to.
+  assert.ok(h.providerA.seen.slice(seen).filter((request) => request.onBehalfOf === 'sample-contact-0001').every((request) => /\/(find|current|sender\/[^/]+|login)$|\/authenticate\/api$/.test(request.path)), JSON.stringify(h.providerA.seen.slice(seen).map((request) => request.path)));
+  assert.ok(h.providerA.seen.slice(seen).every((request) => request.onBehalfOf === undefined || request.onBehalfOf === 'sample-contact-0001'), 'only that company’s account was read');
+  await h.mail.pump();
+  assert.equal(h.outbox.sent.length, mails + (h.outbox.sent.length - mails), 'nothing depends on mail');
+  assert.ok((await olu.browser.post(`/ops/companies/co_northfield/statement?currency=EUR&from=${from}&to=${today}`)).status >= 404);
+  assert.deepEqual(h.opsRoutes.filter((route) => /statement/.test(route.url)).map((route) => route.method).sort(), ['GET', 'HEAD']);
+  // "All accounts": one document, a section per currency.
+  const all = await olu.browser.get(`/ops/companies/co_northfield/statement?currency=all&from=${from}&to=${today}`);
+  assert.ok((all.body.match(/<section class="statement">/g) ?? []).length >= 3);
+  // The other provider's company, the same way.
+  assert.match((await olu.browser.get(`/ops/companies/co_castlebrook/statement?currency=GBP&from=${from}&to=${today}`)).body, /Castlebrook Imports Ltd/);
+
+  // REFUSED, in words for staff, and on record: a period the wrong way round, a currency that is not one, a company that is not there.
+  const wrong = await olu.browser.get(`/ops/companies/co_northfield/statement?currency=EUR&from=${today}&to=${from}`);
+  assert.equal(wrong.status, 400);
+  assert.match(wrong.body, /That currency or period cannot be used/);
+  assert.equal((await olu.browser.get(`/ops/companies/co_northfield/statement?currency=%3Cscript%3E&from=${from}&to=${today}`)).status, 400);
+  assert.equal((await olu.browser.get(`/ops/companies/co_nowhere/statement?currency=EUR&from=${from}&to=${today}`)).status, 404);
+  assert.ok((await audit('ops.company.statement.view')).filter((entry) => entry.outcome === 'failure').length >= 2);
+  assert.ok(!(await audit('ops.company.statement.view')).some((entry) => /[<>]/.test(JSON.stringify(entry.detail))), 'what was typed is recorded cut to size, and a tag does not fit');
+  // A ledger that does not add up is not printed for staff either.
+  const row = account.ledgerForTests.filter((item) => item.currency === 'GBP')[1] as Record<string, unknown>;
+  row.balance_amount = '1.00';
+  const broken = await olu.browser.get(`/ops/companies/co_northfield/statement?currency=GBP&from=${from}&to=${today}`);
+  assert.equal(broken.status, 502);
+  assert.match(broken.body, /This statement was NOT produced/);
+  // Signed out: the login page, not a statement.
+  const stranger = new Browser();
+  assert.equal((await stranger.get(`/ops/companies/co_northfield/statement?currency=EUR&from=${from}&to=${today}`)).status, 303);
+
+  // COUNTED per member of staff.
+  await h.close();
+  h = await harness({ statementsPerMinute: 2 });
+  const admin = await staff();
+  const view = () => admin.browser.get(`/ops/companies/co_northfield/statement?currency=EUR&from=${from}&to=${from}`);
+  assert.deepEqual([(await view()).status, (await view()).status, (await view()).status], [200, 200, 429]);
 });

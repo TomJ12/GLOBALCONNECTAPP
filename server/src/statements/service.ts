@@ -68,11 +68,14 @@ export class Statements {
   async make(company: CompanyRecord, provider: ProviderAdapter, query: StatementQuery): Promise<Statement[]> {
     const at = this.now();
     const { startMs, endMs } = periodBounds(query.from, query.to);
+    // The company's own currency accounts. A statement is of one of them (or of each): never of a currency it has no account in.
+    const held = (await provider.listBalances()).map((balance) => balance.currency.toUpperCase()).sort();
     let currencies: string[];
     if (query.currency === 'all') {
-      currencies = (await provider.listBalances()).map((balance) => balance.currency.toUpperCase()).sort();
+      currencies = held;
       if (currencies.length > MAX_ACCOUNTS) throw new ApiError('validation', { reason: 'statement_too_long', fields: ['currency'] });
-    } else currencies = [query.currency];
+    } else if (held.includes(query.currency)) currencies = [query.currency];
+    else throw new ApiError('not_found');
     const profile = await provider.getCompanyProfile().catch(() => null);
     // This server's records of the company's exchanges, by the conversion each belongs to.
     const records = new Map<string, RevenueRecord>();

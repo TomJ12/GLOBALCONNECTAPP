@@ -54,6 +54,13 @@ export class MockCurrencycloudPlatform implements Transport {
     }
   }
 
+  /** MOCK ONLY: the mock of one client account (by its contact id), for tests that make something arrive in it. */
+  account(contactId: string): MockCurrencycloudServer {
+    const held = this.accounts.get(contactId);
+    if (!held) throw new Error(`No mock account for ${contactId}`);
+    return held.mock;
+  }
+
   private async forward(held: Held, request: TransportRequest): Promise<TransportResponse> {
     if (!held.token) {
       const login = await held.mock.request({ method: 'POST', path: '/v2/authenticate/api', params: { login_id: held.account.contactId, api_key: 'platform' } });

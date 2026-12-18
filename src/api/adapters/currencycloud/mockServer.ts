@@ -364,6 +364,20 @@ export class MockCurrencycloudServer implements Transport {
     });
   }
 
+  /**
+   * MOCK ONLY (tests and demonstrations): an inbound payment arrives now, from a named sender, or money leaves
+   * with a plain debit. It is posted to the ledger like any other entry.
+   */
+  receive(input: { currency: string; amount: string; sender?: string; reference?: string; type?: 'credit' | 'debit'; action?: string }): void {
+    const relatedId = this.nextId('inbound');
+    if (input.sender !== undefined) this.state.senders.set(relatedId, { name: input.sender, country: 'GB', reference: input.reference ?? '' });
+    this.postTransaction({ currency: input.currency.toUpperCase(), amount: new Big(input.amount), type: input.type ?? 'credit', action: input.action ?? 'funding', relatedType: 'inbound_funds', relatedId, relatedReference: '', reason: 'Customer payment', status: 'completed' });
+  }
+  /** MOCK ONLY: the ledger as it is stored (newest first), for a test that needs to damage it. */
+  get ledgerForTests(): Json[] {
+    return this.state.transactions;
+  }
+
   private paginate(key: string, rows: Json[], params: TransportParams | undefined): TransportResponse {
     const perPage = Math.min(100, Math.max(1, Number(one(params, 'per_page') ?? 25) || 25));
     const totalPages = Math.max(1, Math.ceil(rows.length / perPage));
